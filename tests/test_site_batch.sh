@@ -64,6 +64,10 @@ claim() {   # "<seq>[/<submission>] <path> <handle> <content>" lines on stdin ->
   jq -sc '.' <<< "$out" > "$MOCK_SITE/claim.json"
 }
 run() { WS="$fx/ws" BC="$fx/bc" LANES=2 bash "$fx/repo/tools/site_batch.sh" "$@" > "$fx/out" 2> "$fx/err"; }
+bot() {   # git as the batch job's landing identity (author and committer)
+  GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+  GIT_COMMITTER_NAME="github-actions[bot]" GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" git "$@"
+}
 reported() { jq -r --argjson s "$1" 'select(.seq == $s) | .outcome + " " + (.sha // .reason // "")' "$MOCK_SITE/reports.log" 2>/dev/null | tail -1; }
 
 # 1. Not live: nothing is claimed.
@@ -85,6 +89,8 @@ tip=$(git --git-dir="$fx/origin.git" rev-parse main)
 [[ $(git --git-dir="$fx/origin.git" rev-parse "$tip^") == "$main0" ]] && ! git --git-dir="$fx/origin.git" rev-parse -q --verify "$tip^2" >/dev/null || fail "not one commit on main"
 msg=$(git --git-dir="$fx/origin.git" log -1 --format=%B "$tip")
 grep -qE '^\[site\] 3 files \(claim c[0-9]+\)$' <<< "$msg" || fail "subject: $(head -1 <<< "$msg")"
+[[ $(git --git-dir="$fx/origin.git" log -1 --format='%an <%ae> %cn <%ce>' "$tip") == "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>" ]] ||
+  fail "landing identity: $(git --git-dir="$fx/origin.git" log -1 --format='%an <%ae> %cn <%ce>' "$tip")"
 grep -qx 'Receipt: 1 statements/n1.lean alice' <<< "$msg" && grep -qx 'Receipt: 3 proofs/s2.lean bob' <<< "$msg" &&
   grep -qx 'Submitted-by: alice (agent: test-agent; model: test-model)' <<< "$msg" || fail "trailers: $msg"
 [[ $(git --git-dir="$fx/origin.git" diff --name-only "$main0" "$tip" | sort | tr '\n' ' ') == "proofs/n1.lean proofs/s2.lean statements/n1.lean " ]] || fail "landed files"
@@ -155,7 +161,7 @@ run || fail "listedFrom: $(tail -5 "$fx/err")"
 # 5. Landed earlier, its report lost: recognised by its Receipt line, reported landed, nothing new pushed.
 setup
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; printf '%s' "r7" > "$d/c/statements/r7.lean"
-git -C "$d/c" add -A && git -C "$d/c" commit -qm "$(printf '[site] 1 files (claim cold)\n\nReceipt: 7 statements/r7.lean alice')" && git -C "$d/c" push -q origin main
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "$(printf '[site] 1 files (claim c1)\n\nReceipt: 7 statements/r7.lean alice')" && git -C "$d/c" push -q origin main
 earlier=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
 echo "7 statements/r7.lean alice r7" | claim
 run || fail "recovery: $(tail -5 "$fx/err")"
@@ -167,13 +173,30 @@ setup
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; mkdir -p "$d/c/proofs"; printf '%s' "long proof of s2" > "$d/c/proofs/s2.lean"
 git -C "$d/c" add -A && git -C "$d/c" commit -qm "s2 proof" && git -C "$d/c" push -q origin main
 printf '%s' "short" > "$d/c/proofs/s2.lean"
-git -C "$d/c" add -A && git -C "$d/c" commit -qm "$(printf '[site] 1 files (claim cold)\n\nReceipt: 8 proofs/s2.lean alice')" && git -C "$d/c" push -q origin main
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "$(printf '[site] 1 files (claim c2)\n\nReceipt: 8 proofs/s2.lean alice')" && git -C "$d/c" push -q origin main
 shorter=$(git -C "$d/c" rev-parse HEAD)
 printf '%s' "even shorter" > "$d/c/proofs/s2.lean"; git -C "$d/c" commit -qam "replaced again" && git -C "$d/c" push -q origin main; rm -rf "$d"
 echo "8 proofs/s2.lean alice short" | claim
 run || fail "recovery of a replacement: $(tail -5 "$fx/err")"
 [[ $(reported 8) == "landed $shorter" ]] || fail "recovery of a replacement: $(reported 8)"
 jq -e 'select(.receipt == 8 and .status == "modified")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "a recovered replacement credited as new: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+
+# 5a. A Receipt: line in anything but the job's own landing commit is not believed (no landing recognised, no credit):
+# a commit by someone else with a [site] subject, and one by the job's identity under another subject.
+setup
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"
+printf '%s' "forged" > "$d/c/statements/fg1.lean"; git -C "$d/c" add -A
+GIT_AUTHOR_NAME=mallory GIT_AUTHOR_EMAIL=m@m git -C "$d/c" commit -qm "$(printf '[site] 1 files (claim c9)\n\nReceipt: 9 statements/fg1.lean mallory')"
+printf '%s' "forged2" > "$d/c/statements/fg2.lean"; git -C "$d/c" add -A
+bot -C "$d/c" commit -qm "$(printf 'fg2 (#123)\n\nReceipt: 10 statements/fg2.lean mallory')"
+git -C "$d/c" push -q origin main; rm -rf "$d"
+claim <<'EOF'
+9 statements/fg1.lean mallory forged
+10 statements/fg2.lean mallory forged2
+EOF
+run || fail "forged receipt lines: $(tail -5 "$fx/err")"
+[[ $(reported 9) == "rejected already on main" && $(reported 10) == "rejected already on main" ]] || fail "a forged Receipt line was believed: $(reported 9) / $(reported 10)"
+! jq -e 'select(.receipt == 9 or .receipt == 10)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 || fail "a forged Receipt line was credited"
 
 # 5c. A statement deferred by the filing order holds its proof in the same claim back with it.
 setup
@@ -188,7 +211,7 @@ run || fail "deferred statement: $(tail -5 "$fx/err")"
 # 5e. A statement landed earlier (its report lost) and its proof in the same claim: the proof lands on it.
 setup
 d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; printf '%s' "n6" > "$d/c/statements/n6.lean"
-git -C "$d/c" add -A && git -C "$d/c" commit -qm "$(printf '[site] 1 files (claim cold)\n\nReceipt: 71 statements/n6.lean alice')" && git -C "$d/c" push -q origin main
+git -C "$d/c" add -A && bot -C "$d/c" commit -qm "$(printf '[site] 1 files (claim c3)\n\nReceipt: 71 statements/n6.lean alice')" && git -C "$d/c" push -q origin main
 earlier=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
 claim <<'EOF'
 71 statements/n6.lean alice n6

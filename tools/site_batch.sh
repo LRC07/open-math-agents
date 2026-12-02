@@ -22,6 +22,9 @@ SITE="${OMA_SITE:-https://lefttosolve.com}"; LANES="${LANES:-2}"; HOLD_HOURS="${
 CHECK="${CHECK:-$ROOT/tools/batch_check.sh}"
 G=(git -C "$WS")
 SUB_RE="^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$"
+# the identity of this job's landing commits on main (author and committer), and their subject: a commit is taken as
+# one of its landings (its Receipt: lines believed) only when all of these match and it has a single parent
+BOT_NAME="github-actions[bot]"; BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
 mkdir -p "$BC" || exit 1
 log() { echo "$(date -u +%H:%M:%S) $*" >&2; }
 die() { log "$1"; exit "${2:-1}"; }
@@ -165,10 +168,16 @@ declare -a LANDED_AT=()
 
 # --- landed earlier (a report lost, or a lapsed claim's push): its commit on main names the receipt -------------------
 # One scan of main since the oldest receipt of the claim; the commit must hold the receipt's bytes at its path. Its
-# status (a new file, or a shorter proof replacing one) comes from that commit, whatever main holds there now.
+# status (a new file, or a shorter proof replacing one) comes from that commit, whatever main holds there now. Only
+# this job's own landings count: a "[site] N files (claim c...)" commit with one parent, authored and committed by the
+# job's identity. A Receipt: line anywhere else (a pull request's message, a merge) is not believed: it would credit
+# a file a second time, or for someone else.
 oldest=$(printf '%s\n' "${AT[@]}" | sort -n | head -1)
-"${G[@]}" log --first-parent --since="$(date -u -d "@$(( ${oldest:-0} - 3600 ))" +%Y-%m-%dT%H:%M:%SZ)" --format='@%H' -E --grep='^Receipt: [0-9]+ ' "$START" -- 2>/dev/null |
-  while read -r line; do echo "$line"; done > "$BC/site-commits" || true
+"${G[@]}" log --first-parent --since="$(date -u -d "@$(( ${oldest:-0} - 3600 ))" +%Y-%m-%dT%H:%M:%SZ)" \
+  --format='%H%x09%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' -E --grep='^Receipt: [0-9]+ ' "$START" -- 2>/dev/null |
+  awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" \
+    '$2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 == n && $4 == e && $5 == n && $6 == e &&
+     $7 ~ /^\[site\] [0-9]+ files \(claim c[0-9]+\)$/ { print "@" $1 }' > "$BC/site-commits" || true
 : > "$BC/landed-receipts"
 while read -r line; do
   c=${line#@}
@@ -401,8 +410,8 @@ if (( has_accepted )); then
     if (( FLAGS_UNKNOWN )); then log "the review flags could not be read: again"; sleep $(( 5 + 5 * (try % 4) )); continue; fi
     (( ${#LANDED[@]} )) || break
     tree=$(with_files "$LIVE" "${LANDED[@]}") || die "cannot build the landing commit"
-    C=$("${G[@]}" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-         commit-tree "$tree" -p "$LIVE" -m "$(message)") || die "cannot commit"
+    C=$(GIT_AUTHOR_NAME=$BOT_NAME GIT_AUTHOR_EMAIL=$BOT_EMAIL GIT_COMMITTER_NAME=$BOT_NAME GIT_COMMITTER_EMAIL=$BOT_EMAIL \
+         "${G[@]}" commit-tree "$tree" -p "$LIVE" -m "$(message)") || die "cannot commit"
     if out=$(timeout -k 5 150 "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1) ||
        [[ $(timeout 15 "${G[@]}" ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; then MERGED=$C; break; fi
     log "push $try refused: $(printf '%s' "$out" | grep -E 'rejected|error|remote:' | head -2 | tr '\n' ' ' | cut -c1-200)"
