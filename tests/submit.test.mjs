@@ -46,11 +46,16 @@ async function body(handle, files, key = ED.key, opts = {}) {
 }
 
 class MemStore {
-  receipts = []; blobs = new Map(); subs = []; nonces = new Set(); conflicts = 0;
+  receipts = []; blobs = new Map(); subs = []; nonces = new Set(); conflicts = 0; taken = new Map();
   async head() { const r = this.receipts.at(-1); return r ? { seq: r.seq, hash: r.entryHash } : { seq: 0, hash: "0".repeat(64) }; }
-  async firstReceipts(shas) {
+  async firstReceipts(files, by) {   // as lib/submitstore.ts: live claims; in shadow mode, the sender's own receipts too
     const m = new Map();
-    for (const r of this.receipts) if (shas.includes(r.sha256) && !m.has(r.sha256)) m.set(r.sha256, { seq: r.seq, handle: r.handle });
+    for (const f of files) {
+      const k = `${f.sha256} ${f.path}`;
+      if (this.taken.has(k)) { m.set(k, this.taken.get(k)); continue; }
+      const own = by.live ? null : this.receipts.find((r) => r.sha256 === f.sha256 && r.path === f.path && r.handle.toLowerCase() === by.handle.toLowerCase());
+      if (own) m.set(k, { seq: own.seq, handle: own.handle });
+    }
     return m;
   }
   async recent(handle, since) {
@@ -64,10 +69,11 @@ class MemStore {
     if (await this.hasNonce(sub.handle, nonce)) return "replay";
     const h = await this.head();
     if (rs.length && (rs[0].seq !== h.seq + 1 || rs[0].prevHash !== h.hash)) return "conflict";
-    if (rs.some((r) => this.receipts.some((x) => x.sha256 === r.sha256))) return "conflict";   // claims (per distinct file)
+    if (sub.state === "live" && rs.some((r) => this.taken.has(`${r.sha256} ${r.path}`))) return "conflict";   // claims
     const hour = await this.recent(sub.handle, limits.sinceHour), day = await this.recent(sub.handle, limits.sinceDay);
     if (hour.submissions + 1 > limits.perHour || day.files + sub.files > limits.perDay) return "quota";
     this.nonces.add(`${sub.handle.toLowerCase()} ${nonce}`); this.subs.push(sub); this.receipts.push(...rs);
+    if (sub.state === "live") for (const r of rs) this.taken.set(`${r.sha256} ${r.path}`, { seq: r.seq, handle: r.handle });
     return "ok";
   }
 }
@@ -114,12 +120,19 @@ test("the door: receipts for new files, chained; resends, copies and bad request
   assert.equal(r1.mode, "shadow");
   assert.equal(await verifyChain(s.receipts), true);
   assert.equal(s.blobs.size, 2);
-  // the same files again from alice: already received; from bob: an identical earlier receipt (no new receipt)
+  // the same files again from alice: already received (shadow: her own receipts; nothing new)
   const again = await acceptSubmission(s, lookup, await body("alice", files));
   assert.deepEqual(again.rejected.map((r) => [r.path, r.reason, r.receipt]), [["proofs/a.lean", "already_received", 1], ["statements/a.lean", "already_received", 2]]);
+  // from bob, in shadow mode: receipted (a shadow receipt takes nothing: it never lands, and must keep no file out)
   const copy = await acceptSubmission(s, lookup, await body("bob", { "proofs/a.lean": files["proofs/a.lean"] }, OTHER.key));
-  assert.deepEqual(copy.rejected, [{ path: "proofs/a.lean", reason: "identical_to_an_earlier_receipt", receipt: 1 }]);
-  assert.equal(s.receipts.length, 2);
+  assert.deepEqual([copy.rejected, copy.receipts.map((r) => r.seq)], [[], [3]]);
+  // live: alice's live receipt takes the file at that path; bob's copy is identical to it; at another path it is new
+  const lv = await acceptSubmission(s, lookup, await body("alice", { "proofs/l.lean": "live file" }), new Date(), { live: true });
+  assert.equal(lv.receipts[0].seq, 4);
+  const lcopy = await acceptSubmission(s, lookup, await body("bob", { "proofs/l.lean": "live file", "proofs/m.lean": "live file" }, OTHER.key), new Date(), { live: true });
+  assert.deepEqual(lcopy.rejected, [{ path: "proofs/l.lean", reason: "identical_to_an_earlier_receipt", receipt: 4 }]);
+  assert.deepEqual(lcopy.receipts.map((r) => r.path), ["proofs/m.lean"]);
+  assert.equal(s.receipts.length, 5);
   // a file that is not what the manifest says, a key not on the account, a replayed manifest, a stale clock
   const b = await body("alice", { "proofs/b.lean": "b" });
   assert.equal((await acceptSubmission(s, lookup, { ...b, files: { "proofs/b.lean": "c" } })).error, "file_mismatch");
@@ -246,15 +259,15 @@ test("the D1 store: receipts, duplicates, replays, a moved chain and the submiss
   assert.equal(await s.commit(sub, "9".repeat(32), [{ seq: h.seq + 1, receivedAt: sub.receivedAt, handle: "alice", path: "proofs/w.lean", gitBlob: "0".repeat(40), sha256: "3".repeat(64), submission: sub.id, sigDigest: "d", prevHash: h.hash, entryHash: "4".repeat(64) }], { sinceHour: "2000-01-01T00:00:00Z", sinceDay: "2000-01-01T00:00:00Z", perHour: 60, perDay: 5000 }), "conflict");
   assert.equal(await s.hasNonce("alice", "9".repeat(32)), false);
   db.prepare("DELETE FROM sub_receipts WHERE seq = ?").run(h.seq + 1);
-  // two handles send the same new bytes at once: one receipt, the other is told it is identical to it
+  // two handles send the same new file at once (live): one receipt, the other is told it is identical to it
   const same = "theorem raced : True := trivial\n";
   const [ra, rb] = await Promise.all([
-    acceptSubmission(s, lookup, await body("alice", { "proofs/raced.lean": same })),
-    acceptSubmission(s, lookup, await body("bob", { "proofs/raced.lean": same }, OTHER.key)),
+    acceptSubmission(s, lookup, await body("alice", { "proofs/raced.lean": same }), new Date(), { live: true }),
+    acceptSubmission(s, lookup, await body("bob", { "proofs/raced.lean": same }, OTHER.key), new Date(), { live: true }),
   ]);
   assert.equal(ra.receipts.length + rb.receipts.length, 1, JSON.stringify([ra, rb]));
   assert.deepEqual([...ra.rejected, ...rb.rejected].map((r) => r.reason), ["identical_to_an_earlier_receipt"]);
-  // two paths of one submission with the same bytes: both receipted, one claim
+  // two paths of one submission with the same bytes: both receipted (a file is its bytes at its path)
   const twin = await acceptSubmission(s, lookup, await body("alice", { "proofs/t1.lean": "twin\n", "proofs/t2.lean": "twin\n" }));
   assert.equal(twin.ok, true, JSON.stringify(twin));
   assert.equal(twin.receipts.length, 2);
@@ -274,11 +287,41 @@ test("the D1 store: receipts, duplicates, replays, a moved chain and the submiss
   writeFileSync(join(dir, "allowed"), `alice ${keysOf.alice.split("\n")[0]}\n`);
   execFileSync("ssh-keygen", ["-Y", "verify", "-f", join(dir, "allowed"), "-I", "alice", "-n", NAMESPACE, "-s", signed + ".sig"], { input: readFileSync(signed) });
   assert.equal((await s.recent("ALICE", "2000-01-01T00:00:00Z")).submissions, 4);
-  // receipts from before the claims table get their claims when the store starts
-  db.exec("DELETE FROM sub_claims");
+  // live receipts from before the claims table get their claims when the store starts; shadow ones never
+  db.exec("DELETE FROM sub_taken");
   const s2 = new D1SubmitStore(d1(db));
-  const copy = await acceptSubmission(s2, lookup, await body("bob", { "proofs/a.lean": "a" }, OTHER.key));
-  assert.deepEqual(copy.rejected.map((r) => r.reason), ["identical_to_an_earlier_receipt"]);
+  const copy = await acceptSubmission(s2, lookup, await body("bob", { "proofs/raced.lean": same, "proofs/a.lean": "a" }, OTHER.key), new Date(), { live: true });
+  assert.deepEqual(copy.rejected.map((r) => [r.path, r.reason]), [["proofs/raced.lean", "identical_to_an_earlier_receipt"]]);
+  assert.deepEqual(copy.receipts.map((r) => r.path), ["proofs/a.lean"], "a shadow receipt kept a file out");
+});
+
+test("the D1 store: a file is taken only by a live receipt of it at that path, queued or landed", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  const db = new sqlite.DatabaseSync(":memory:");
+  const s = new D1SubmitStore(d1(db));
+  const t0 = new Date();
+  // alice's phase-1 (shadow) receipt of the file: bob's live one is receipted all the same (and queued)
+  const sh = await acceptSubmission(s, lookup, await body("alice", { "proofs/f.lean": "F" }), t0);
+  assert.equal(sh.receipts.length, 1);
+  // (alice, in shadow mode again, sees her own shadow receipt as received already)
+  const a0 = await acceptSubmission(s, lookup, await body("alice", { "proofs/f.lean": "F" }), t0);
+  assert.deepEqual(a0.rejected.map((r) => [r.reason, r.receipt]), [["already_received", 1]]);
+  const b1 = await acceptSubmission(s, lookup, await body("bob", { "proofs/f.lean": "F" }, OTHER.key), t0, { live: true });
+  assert.deepEqual([b1.rejected, b1.receipts.map((r) => r.seq)], [[], [2]]);
+  // now bob's queued receipt takes it: alice's live copy at that path is identical to it (and at another path, new)
+  const a1 = await acceptSubmission(s, lookup, await body("alice", { "proofs/f.lean": "F", "proofs/g.lean": "F" }), t0, { live: true });
+  assert.deepEqual(a1.rejected, [{ path: "proofs/f.lean", reason: "identical_to_an_earlier_receipt", receipt: 2 }]);
+  assert.deepEqual(a1.receipts.map((r) => r.path), ["proofs/g.lean"]);
+  // bob's receipt is rejected: the file is free again; alice's live copy gets a receipt
+  const got = await s.claim(10, 8e6, "claimtaken1", 3600, t0, FAR);
+  assert.ok(got.some((f) => f.seq === 2));
+  await s.report("claimtaken1", [{ seq: 2, outcome: "rejected", reason: "lean error" }], t0);
+  const a3 = await acceptSubmission(s, lookup, await body("alice", { "proofs/f.lean": "F" }), t0, { live: true });
+  assert.deepEqual([a3.rejected, a3.receipts.length], [[], 1]);
+  // landed: still taken
+  const g = (await s.claim(10, 8e6, "claimtaken2", 3600, t0, FAR)).find((f) => f.path === "proofs/f.lean");
+  await s.report("claimtaken2", [{ seq: g.seq, outcome: "landed", sha: "d".repeat(40) }], t0);
+  const b2 = await acceptSubmission(s, lookup, await body("bob", { "proofs/f.lean": "F" }, OTHER.key), t0, { live: true });
+  assert.deepEqual(b2.rejected.map((r) => [r.reason, r.receipt]), [["identical_to_an_earlier_receipt", g.seq]]);
 });
 
 test("the D1 store: the hourly limit holds for submissions sent at once", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -390,15 +433,16 @@ test("the shadow run: past submissions through the door's checks, counted", () =
   const big = "x".repeat(LIMITS.fileBytes + 1);
   writeFileSync(f, [
     { handle: "alice", at: "2026-11-30T00:00:00Z", pr: 1, files: [{ path: "proofs/a.lean", content: "A" }, { path: "statements/a.lean", content: "SA" }] },
-    { handle: "bob", at: "2026-11-30T00:05:00Z", pr: 2, files: [{ path: "proofs/b.lean", content: "A" }] },          // copy of alice's bytes
+    { handle: "bob", at: "2026-11-30T00:05:00Z", pr: 2, files: [{ path: "proofs/b.lean", content: "A" }] },          // alice's bytes, another path
+    { handle: "frank", at: "2026-11-30T00:05:30Z", pr: 7, files: [{ path: "proofs/a.lean", content: "A" }] },        // a copy of alice's file
     { handle: "alice", at: "2026-11-30T00:06:00Z", pr: 3, files: [{ path: "proofs/a.lean", content: "A" }] },        // her own again
     { handle: "carol", at: "2026-11-30T00:07:00Z", pr: 4, files: [{ path: "proofs/a.lean", content: "other" }] },    // same path, later
     { handle: "dan", at: "2026-11-30T00:08:00Z", pr: 5, files: [{ path: "README.md", content: "x" }] },
     { handle: "eve", at: "2026-11-30T00:09:00Z", pr: 6, files: [{ path: "proofs/e.lean", content: big }] },
   ].map((o) => JSON.stringify(o)).join("\n") + "\n");
   const outp = JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "tools/shadow_replay.mjs", f], { encoding: "utf8" }));
-  assert.deepEqual(outp.outcomes, { receipted: 2, identical_to_an_earlier_receipt: 1, already_received: 1, same_path_earlier: 1, bad_path: 1, file_too_large: 1 });
-  assert.equal(outp.submissions, 6);
+  assert.deepEqual(outp.outcomes, { receipted: 3, identical_to_an_earlier_receipt: 1, already_received: 1, same_path_earlier: 1, bad_path: 1, file_too_large: 1 });
+  assert.equal(outp.submissions, 7);
 });
 
 test("the queue: receipt order per path across jobs, deferrals, resending a rejected file, earliest receipts", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
@@ -466,7 +510,7 @@ test("the queue: a claim id acquires once, deferrals are not faults, a rejected 
   const held = await s.claim(10, 8e6, "claimreject", 3600, at, FAR);
   assert.ok(held.some((f) => f.seq === seq1));
   assert.deepEqual(await s.report("claimreject", [{ seq: seq1, outcome: "rejected", reason: "lean error" }], at), [{ seq: seq1, ok: true }]);
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_claims WHERE seq = ?").get(seq1).n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_taken WHERE seq = ?").get(seq1).n, 0);
   const again = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "same" }), new Date(), { live: true });
   assert.deepEqual(again.rejected, []);
   assert.ok(again.receipts[0].seq > seq1);

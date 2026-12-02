@@ -268,13 +268,17 @@ export type SubmissionRow = {
 };
 export interface SubmitStore {
   head(): Promise<{ seq: number; hash: string }>;
-  /** Who first got a receipt for each of these SHA-256s (its claim), if anyone. */
-  firstReceipts(sha256s: string[]): Promise<Map<string, { seq: number; handle: string }>>;
+  /**
+   * For each of these files (bytes at a path), the receipt that has it taken, if any, keyed "<sha256> <path>": a live
+   * receipt of the same bytes at the same path that is queued or landed (its claim; a rejection gives it up). Shadow
+   * receipts never take a file; in shadow mode (`by.live` false) the sender's own earlier receipt of it is reported too.
+   */
+  firstReceipts(files: { sha256: string; path: string }[], by: { handle: string; live: boolean }): Promise<Map<string, { seq: number; handle: string }>>;
   recent(handle: string, sinceIso: string): Promise<{ submissions: number; files: number }>;
   hasNonce(handle: string, nonce: string): Promise<boolean>;
   putBlobs(blobs: Blob[]): Promise<void>;
   /**
-   * Writes the submission, its nonce, its receipts and a claim per receipted SHA-256 in one transaction, which also
+   * Writes the submission, its nonce, its receipts and (live) a claim per receipted file in one transaction, which also
    * re-checks the handle's limits: "conflict" when the chain moved or another submission claimed one of the files
    * meanwhile, "quota" when the limits are reached, "replay" when this nonce was used.
    */
@@ -339,8 +343,9 @@ export async function acceptSubmission(
   const day = await store.recent(m.handle, new Date(now.getTime() - 86_400_000).toISOString());
   if (day.files + m.files.length > LIMITS.filesPerDay) return fail(429, "rate_limited", `at most ${LIMITS.filesPerDay} files a day`);
   if (await store.hasNonce(m.handle, m.nonce)) return fail(409, "replay", "this manifest was received already");
-  // first come, first receipted: an identical file already received keeps its receipt. Decided again on every attempt,
-  // and the claims are written in the same transaction as the receipts, so two senders of the same bytes cannot both win.
+  // first come, first receipted: a file (the same bytes at the same path) with a live receipt still queued or landed is
+  // taken. Decided again on every attempt, and the claims are written in the same transaction as the receipts, so two
+  // senders of the same file cannot both win. Shadow receipts take nothing.
   const id = (await sha256hex(`${m.handle} ${m.nonce}`)).slice(0, 24);
   const sigDigest = await sha256hex(sig.raw);
   const receivedAt = now.toISOString();
@@ -350,11 +355,11 @@ export async function acceptSubmission(
   };
   let stored = false;
   for (let attempt = 0; attempt < 6; attempt++) {
-    const firsts = await store.firstReceipts(blobs.map((b) => b.sha256));
+    const firsts = await store.firstReceipts(m.files.map((f) => ({ sha256: f.sha256, path: f.path })), { handle: m.handle, live: mode === "live" });
     const rejected: SubmissionRow["rejected"] = [];
     const fresh: { f: ManifestFile; blob: Blob }[] = [];
     m.files.forEach((f, i) => {
-      const first = firsts.get(f.sha256);
+      const first = firsts.get(`${f.sha256} ${f.path}`);
       if (!first) fresh.push({ f, blob: blobs[i] });
       else if (first.handle.toLowerCase() === m.handle.toLowerCase()) rejected.push({ path: f.path, reason: "already_received", receipt: first.seq });
       else rejected.push({ path: f.path, reason: "identical_to_an_earlier_receipt", receipt: first.seq });

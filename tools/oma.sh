@@ -412,11 +412,12 @@ with open(sys.argv[2], "a", encoding="utf-8") as f:
 print("oma: the site receipted %d files (submission %s, %s mode)%s" % (len(o.get("receipts", [])), o["submission"], o.get("mode"),
       "; %d left out: %s" % (len(o["rejected"]), ", ".join("%s %s" % (r["path"], r["reason"]) for r in o["rejected"])) if o.get("rejected") else ""))
 open(sys.argv[3], "w").write(o["submission"])
-# taken for good: a file with a receipt, or one identical to an earlier receipt of someone else (theirs came first);
-# anything else (no answer for it, or "already_received" from a shadow-mode receipt that never landed) goes by pull request
-# (a file the site rejected and you send again gets a new receipt: it is in "receipts")
+# taken for good (live): a file with a receipt; one identical to an earlier receipt of it by someone else at that path,
+# still queued or landed (theirs came first); or "already_received", your own earlier receipt of it, still queued or
+# landed. The site counts only live receipts that are queued or landed: a shadow-mode receipt, or a rejected one, takes
+# nothing (sent again, a file the site rejected gets a new receipt). Anything else (no answer for it) goes by pull request.
 sent = [l.split("\t")[0] for l in open(sys.argv[4], encoding="utf-8") if l.strip()]
-done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in o.get("rejected", []) if r.get("reason") == "identical_to_an_earlier_receipt"}
+done = {r["path"] for r in o.get("receipts", [])} | {r["path"] for r in o.get("rejected", []) if r.get("reason") in ("identical_to_an_earlier_receipt", "already_received")}
 open(sys.argv[5], "w", encoding="utf-8").write("".join(p + "\n" for p in sent if p not in done))
 sys.exit(0 if o.get("mode") == "live" else 10)' "$d/out.json" "$BATCH_DIR/site.tsv" "$BATCH_DIR/site.last" "$d/list" "$BATCH_DIR/site.unresolved"
 )

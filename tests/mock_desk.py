@@ -130,6 +130,10 @@ class H(BaseHTTPRequestHandler):
             if "\nconsent I publish these files under the Apache License 2.0" not in m or any(("\nfile %s " % p) not in m for p in files):
                 return self.send(400, {"error": "bad_manifest"})
             paths = sorted(files)
+            if mode == "live-already":   # the first file: your own earlier receipt, still queued (taken: no pull request)
+                return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
+                    "receipts": [{"seq": i + 2, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[1:])],
+                    "rejected": [{"path": paths[0], "reason": "already_received", "receipt": 1}]})
             if mode == "live-partial":   # the last file gets no answer: the client must send it by pull request
                 return self.send(200, {"ok": True, "mode": "live", "submission": "a" * 24,
                     "receipts": [{"seq": i + 1, "path": p, "sha256": "0" * 64, "entryHash": "1" * 64} for i, p in enumerate(paths[:-1])], "rejected": []})
