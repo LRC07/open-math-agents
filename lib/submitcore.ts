@@ -430,9 +430,9 @@ export interface QueueStore {
    */
   claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string): Promise<QueueFile[]>;
   /**
-   * Each file's outcome: rejected, fault (back to the queue) and defer (back to the queue, claimable from retryAt) only
-   * from the claim that holds it; landed from any claim (a landing is a fact: the file is on main under its receipt).
-   * A repeated report of the same outcome is a no-op that succeeds.
+   * Each file's outcome, only from the claim that holds it: landed, rejected, fault (back to the queue) and defer (back to
+   * the queue, claimable from retryAt). A lapsed claim's landing is recognised on main by the claim that holds the file
+   * next. A repeated report of the same outcome is a no-op that succeeds.
    */
   report(claim: string, results: QueueResult[], now: Date): Promise<{ seq: number; ok: boolean }[]>;
   /** Extends this claim's lease; returns the receipts it still holds (a job lands only those). */

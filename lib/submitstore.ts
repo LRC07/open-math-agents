@@ -278,11 +278,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     const out: { seq: number; ok: boolean }[] = [];
     for (const r of results) {
       let res: unknown;
-      if (r.outcome === "landed") {   // a fact, from whichever claim landed it (a lapsed claim's push included)
+      if (r.outcome === "landed") {   // only from the claim that holds the file (its lease may have run out, if no other
+        // claim took the file since): a lapsed claim's push is recognised on main by the claim that holds it now
+        // (tools/site_batch.sh, "landed earlier"), so a landing is never recorded, or credited, from a claim that lost it
         res = await this.db.prepare(
-          `UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ?, credit = 'owed', credit_due = NULL, claim = ?,
-             claim_until = NULL, updated_at = ? WHERE seq = ? AND state != 'landed'`,
-        ).bind(r.sha, nowIso, claim, nowIso, r.seq).run();
+          `UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ?, credit = 'owed', credit_due = NULL,
+             claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+        ).bind(r.sha, nowIso, nowIso, r.seq, claim).run();
       } else if (r.outcome === "defer") {   // a blocker that may clear (an earlier pull request, a review flag): later;
         // not a failed attempt (the claim's count is given back)
         res = await this.db.prepare(
