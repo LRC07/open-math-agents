@@ -1,7 +1,7 @@
 import { guarded, json } from "@/lib/desk";
 import { verifyWorkflowToken } from "@/lib/ghoidc";
 import { getPrList } from "@/lib/submissions";
-import { PATH_RE, HANDLE_RE, parseCredits, parseResults } from "@/lib/submitcore";
+import { PATH_RE, HANDLE_RE, earliestView, parseCredits, parseResults } from "@/lib/submitcore";
 import { submitLive, submitStore } from "@/lib/submitenv";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
@@ -13,7 +13,8 @@ const MAX_FILES = 200, MAX_BYTES = 8_000_000;
 /**
  * GET /api/queue: whether the site is live and how many receipts stand where (public).
  * GET /api/queue?view=earliest&paths=<file>,...&by=<author>: for each file, the earliest receipt not yet landed or
- * rejected from another author (the batch job's filing order: an earlier receipt goes before a later pull request).
+ * rejected from another author (the batch job's filing order: an earlier receipt goes before a later pull request);
+ * nothing while the site is not live (lib/submitcore.ts earliestView).
  */
 async function get(req: Request) {
   const store = submitStore();
@@ -21,8 +22,7 @@ async function get(req: Request) {
   if (sp.get("view") === "earliest") {
     const paths = (sp.get("paths") ?? "").split(",").filter(Boolean), by = sp.get("by") ?? "";
     if (!paths.length || paths.length > 200 || !paths.every((p) => PATH_RE.test(p)) || !HANDLE_RE.test(by)) return json({ error: "bad_request" }, 400);
-    if (!store) return json({ enabled: false, earliest: {} });
-    return json({ enabled: true, earliest: Object.fromEntries(await store.earliestOutstanding(paths, by)) });
+    return json(await earliestView(store, store ? await submitLive() : false, paths, by));
   }
   if (!store) return json({ enabled: false, live: false });
   return json({ enabled: true, live: await submitLive(), counts: await store.counts() });

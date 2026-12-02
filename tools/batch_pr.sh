@@ -273,7 +273,8 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
       [[ $code == 404 ]] && echo '{"earliest": {}}' > "$BC/receipts.json"
       [[ $code == 200 || $code == 404 ]] || die "cannot read the site's queue (filing order): tried again later" 4
     fi
-    jq -r '(.earliest // {}) | to_entries[] | [.key, (.value.seq | tostring), .value.handle, .value.receivedAt] | @tsv' "$BC/receipts.json" >> "$BC/receipts.tsv" ||
+    # (a site that is not live has no queue that lands anything: its receipts hold nothing back, whatever it lists)
+    jq -r 'if .live == false then empty else ((.earliest // {}) | to_entries[] | [.key, (.value.seq | tostring), .value.handle, .value.receivedAt] | @tsv) end' "$BC/receipts.json" >> "$BC/receipts.tsv" ||
       die "the site's queue is unreadable (filing order): tried again later" 4
   }
   : > "$BC/receipts.tsv"

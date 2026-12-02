@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONSENT_V1, MANIFEST_HEADER, NAMESPACE, LIMITS, acceptSubmission, gitBlobId, parseKeys, parseManifest, parseSshSig,
-  receiptLine, sha256hex, verifyChain, verifySshSig, parseResults, parseCredits, receiptAsPr, receiptUrl, githubKeyLookup,
+  receiptLine, sha256hex, verifyChain, verifySshSig, parseResults, parseCredits, receiptAsPr, receiptUrl, githubKeyLookup, earliestView,
 } from "../lib/submitcore.ts";
 import { D1SubmitStore, MAX_ATTEMPTS } from "../lib/submitstore.ts";
 
@@ -459,6 +459,10 @@ test("the queue: receipt order per path across jobs, deferrals, resending a reje
   assert.equal(early.get("proofs/p.lean").handle, "alice");
   assert.equal(early.get("proofs/r.lean").handle, "bob");
   assert.equal((await s.earliestOutstanding(["proofs/p.lean"], "ALICE")).get("proofs/p.lean").handle, "bob");
+  // the public view: the same while live; nothing at all once the live switch is off (a rollback)
+  assert.equal((await earliestView(s, true, ["proofs/p.lean"], "carol")).earliest["proofs/p.lean"].handle, "alice");
+  assert.deepEqual(await earliestView(s, false, ["proofs/p.lean"], "carol"), { enabled: true, live: false, earliest: {} });
+  assert.deepEqual(await earliestView(null, false, ["proofs/p.lean"], "carol"), { enabled: false, live: false, earliest: {} });
   // alice's is deferred (an earlier pull request): bob's whole submission comes free only after hers is decided
   const soon = new Date(t0.getTime() + 600_000);
   assert.deepEqual(await s.report("claimalice1", [{ seq: 1, outcome: "defer", retryAt: soon.toISOString(), reason: "an earlier pull request" }], t0), [{ seq: 1, ok: true }]);

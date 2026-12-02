@@ -425,6 +425,16 @@ export interface QueueStore {
   receiptForCredit(seq: number): Promise<CreditReceipt | null>;
   counts(): Promise<Record<string, number>>;
 }
+/**
+ * GET /api/queue?view=earliest: for each file, the earliest receipt not yet landed or rejected from another author (the
+ * filing order the batch jobs keep). Nothing while the site is not live: with the live switch off (a rollback) the
+ * receipts left queued land nowhere, so they must hold no pull request or batch back. They are not dropped: turned on
+ * again, the site's batch job takes them in their order (against pull requests opened before them only).
+ */
+export async function earliestView(store: Pick<QueueStore, "earliestOutstanding"> | null, live: boolean, paths: string[], by: string) {
+  if (!store || !live) return { enabled: Boolean(store), live: false, earliest: {} };
+  return { enabled: true, live: true, earliest: Object.fromEntries(await store.earliestOutstanding(paths, by)) };
+}
 export const MAX_REASON = 300;
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** The queue results a job reports (validated; anything malformed is left out). */

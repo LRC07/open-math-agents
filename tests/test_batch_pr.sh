@@ -320,6 +320,11 @@ echo '{"earliest": {"proofs/s2.lean": {"seq": 9, "handle": "zoe", "receivedAt": 
 run || fail "receipt order: $(tail -5 "$fx/err")"
 jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | rejected | an earlier submission received by the site (receipt 9)' || fail "an earlier receipt did not go first"
 jq -r .body "$fx/comment.json" | grep -qF '`statements/new.lean` | merged' || fail "a later receipt held a batch file back"
+# 12e3. The site's live switch off (a rollback): its queued receipts hold nothing back.
+setup
+echo '{"enabled": true, "live": false, "earliest": {"proofs/s2.lean": {"seq": 9, "handle": "zoe", "receivedAt": "2026-11-30T00:00:00.000Z"}}}' > "$fx/receipts.json"
+run || fail "receipts while not live: $(tail -5 "$fx/err")"
+jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | merged' || fail "a receipt held a batch file back while the site is not live"
 echo '{"earliest": {}}' > "$fx/receipts.json"
 # 12f. Review flags that cannot be read: nothing lands, nothing is closed (never read as "nothing flagged").
 setup
