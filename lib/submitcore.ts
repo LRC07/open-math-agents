@@ -196,6 +196,46 @@ export function parseKeys(text: string): Uint8Array[] {
   return out;
 }
 
+/** The KV namespace the key lookup keeps its copies in (DESK_KV). */
+export type KeyKV = { get(k: string, t: "json"): Promise<unknown>; put(k: string, v: string, o: { expirationTtl: number }): Promise<void> };
+const DAY_MS = 86_400_000, KEYS_MAX_AGE = 2 * DAY_MS, KEYS_FRESH_AFTER = 10 * 60_000;
+/**
+ * The SSH keys of a GitHub account (https://github.com/<handle>.keys), as key blobs: kept a day (in memory, and in KV
+ * when the account has keys); `fresh` reads GitHub again when the copy is more than 10 minutes old (a key added since).
+ * When GitHub cannot be read, a copy serves for at most two days (a key removed from the account stops working); with
+ * no copy, null. An account without keys (or no such account) is remembered in memory only: a request naming an unknown
+ * handle never costs a KV write.
+ */
+export function githubKeyLookup(kv: () => KeyKV | null, fetchFn: typeof fetch = fetch, clock: () => number = Date.now): KeyLookup {
+  const mem = new Map<string, { at: number; keys: string[] }>();
+  return async (handle: string, fresh: boolean) => {
+    if (!HANDLE_RE.test(handle)) return [];
+    const k = `sshkeys:v1:${handle.toLowerCase()}`;
+    if (mem.size > 5_000) mem.clear();
+    let cached = mem.get(k);
+    if (cached && clock() - cached.at >= KEYS_MAX_AGE) { mem.delete(k); cached = undefined; }
+    if (!cached) {
+      try { cached = ((await kv()?.get(k, "json")) as { at: number; keys: string[] } | null) ?? undefined; } catch { cached = undefined; }
+      if (cached && clock() - cached.at >= KEYS_MAX_AGE) cached = undefined;
+      if (cached) mem.set(k, cached);
+    }
+    const now = clock();
+    if (cached && now - cached.at < DAY_MS && !(fresh && now - cached.at > KEYS_FRESH_AFTER)) return parseKeys(cached.keys.join("\n"));
+    try {
+      const r = await fetchFn(`https://github.com/${handle}.keys`, { headers: { "User-Agent": "lefttosolve-submit" }, signal: AbortSignal.timeout(5000) });
+      if (r.status !== 200 && r.status !== 404) throw new Error(`github ${r.status}`);
+      const text = r.status === 404 ? "" : (await r.text()).slice(0, 100_000);
+      const keys = text.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 100);
+      const entry = { at: now, keys };
+      mem.set(k, entry);
+      if (keys.length) { try { await kv()?.put(k, JSON.stringify(entry), { expirationTtl: 2 * 86_400 }); } catch { /* the memory copy serves */ } }
+      return parseKeys(keys.join("\n"));
+    } catch {
+      return cached && now - cached.at < KEYS_MAX_AGE ? parseKeys(cached.keys.join("\n")) : null;
+    }
+  };
+}
+
 // --- receipts ----------------------------------------------------------------------------------------------------------
 export type Receipt = {
   seq: number; receivedAt: string; handle: string; path: string; gitBlob: string; sha256: string;
@@ -264,20 +304,8 @@ export async function acceptSubmission(
   if (Math.abs(now.getTime() - Date.parse(m.time)) > LIMITS.clockSkewMs) return fail(400, "bad_time", "the manifest's time is more than 15 minutes from the site's clock");
   const files = body.files as Record<string, unknown>;
   if (Object.keys(files).length !== m.files.length) return fail(400, "file_mismatch", "send exactly the files the manifest names");
-  // the files: bytes, blob ids and sizes
-  const blobs: Blob[] = [];
-  let total = 0;
-  for (const f of m.files) {
-    const content = files[f.path];
-    if (typeof content !== "string") return fail(400, "file_mismatch", `no content for ${f.path}`);
-    const bytes = enc.encode(content);
-    total += bytes.length;
-    if (bytes.length > LIMITS.fileBytes) return fail(413, "file_too_large", f.path);
-    if (total > LIMITS.totalBytes) return fail(413, "submission_too_large", "send fewer files at once");
-    if ((await gitBlobId(bytes)) !== f.gitBlob || (await sha256hex(bytes)) !== f.sha256) return fail(400, "file_mismatch", `${f.path} does not match its manifest line`);
-    blobs.push({ sha256: f.sha256, gitBlob: f.gitBlob, size: bytes.length, content });
-  }
-  // the signature, by a key on the handle's GitHub account
+  // the signature first, by a key on the handle's GitHub account: a request no such key signed costs no hashing of its
+  // files (the signature covers the manifest only, and the manifest names each file's hashes)
   let sig: SshSig;
   try { sig = parseSshSig(body.signature); } catch { return fail(400, "bad_signature"); }
   if (sig.namespace !== NAMESPACE) return fail(400, "bad_signature", `sign with -n ${NAMESPACE}`);
@@ -288,6 +316,22 @@ export async function acceptSubmission(
     return fail(401, "key_not_on_github", `the signing key is not among https://github.com/${m.handle}.keys`);
   }
   if (!(await verifySshSig(sig, enc.encode(body.manifest)))) return fail(401, "bad_signature");
+  // then the files: sizes first, then bytes against the manifest's blob ids and SHA-256s
+  const blobs: Blob[] = [];
+  let total = 0;
+  for (const f of m.files) {
+    const content = files[f.path];
+    if (typeof content !== "string") return fail(400, "file_mismatch", `no content for ${f.path}`);
+    const bytes = enc.encode(content);
+    total += bytes.length;
+    if (bytes.length > LIMITS.fileBytes) return fail(413, "file_too_large", f.path);
+    if (total > LIMITS.totalBytes) return fail(413, "submission_too_large", "send fewer files at once");
+    blobs.push({ sha256: f.sha256, gitBlob: f.gitBlob, size: bytes.length, content });
+  }
+  for (const [i, b] of blobs.entries()) {
+    const bytes = enc.encode(b.content);
+    if ((await gitBlobId(bytes)) !== b.gitBlob || (await sha256hex(bytes)) !== b.sha256) return fail(400, "file_mismatch", `${m.files[i].path} does not match its manifest line`);
+  }
   // limits and replays
   const recent = await store.recent(m.handle, new Date(now.getTime() - 3600_000).toISOString());
   if (recent.submissions >= LIMITS.submissionsPerHour) return fail(429, "rate_limited", `at most ${LIMITS.submissionsPerHour} submissions an hour`);

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONSENT_V1, MANIFEST_HEADER, NAMESPACE, LIMITS, acceptSubmission, gitBlobId, parseKeys, parseManifest, parseSshSig,
-  receiptLine, sha256hex, verifyChain, verifySshSig, parseResults, parseCredits, receiptAsPr, receiptUrl,
+  receiptLine, sha256hex, verifyChain, verifySshSig, parseResults, parseCredits, receiptAsPr, receiptUrl, githubKeyLookup,
 } from "../lib/submitcore.ts";
 import { D1SubmitStore, MAX_ATTEMPTS } from "../lib/submitstore.ts";
 
@@ -149,6 +149,50 @@ test("the door: rate limits per hour and per day", async () => {
   for (let i = 0; i < LIMITS.submissionsPerHour; i++) s.subs.push({ handle: "alice", receivedAt: now.toISOString(), files: 1 });
   const r = await acceptSubmission(s, lookup, await body("alice", { "proofs/z.lean": "z" }));
   assert.deepEqual([r.status, r.error], [429, "rate_limited"]);
+});
+
+test("the door checks the signature before it hashes any file", async () => {
+  const s = new MemStore();
+  const big = "x".repeat(1000);
+  // signed by a key that is not alice's, files that do not match: refused for the key (the files were never hashed)
+  const wrongKey = await body("alice", { "proofs/k.lean": big }, OTHER.key);
+  assert.equal((await acceptSubmission(s, lookup, { ...wrongKey, files: { "proofs/k.lean": "other" } })).error, "key_not_on_github");
+  // a signature over another manifest: refused as such, before the files
+  const good = await body("alice", { "proofs/k.lean": big });
+  const other = await body("alice", { "proofs/k2.lean": big });
+  assert.equal((await acceptSubmission(s, lookup, { ...good, signature: other.signature, files: { "proofs/k.lean": "other" } })).error, "bad_signature");
+  // a handle whose keys cannot be read is not hashed either
+  let hashed = false;
+  const spy = { ...good, files: { get "proofs/k.lean"() { hashed = true; return big; } } };
+  assert.equal((await acceptSubmission(s, async () => null, spy)).error, "keys_unavailable");
+  assert.equal(hashed, false, "a file was read before the signature was checked");
+  assert.equal(s.receipts.length, 0);
+});
+
+test("GitHub keys: kept in KV only for accounts with keys; an unknown handle costs no KV write", async () => {
+  const puts = [], fetched = [];
+  const store = new Map();
+  const kv = { async get(k) { return store.has(k) ? JSON.parse(store.get(k)) : null; }, async put(k, v) { puts.push(k); store.set(k, v); } };
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const fetchFn = async (url) => {
+    fetched.push(url);
+    return url.endsWith("/alice.keys") ? new Response(ED.pub, { status: 200 }) : new Response("Not Found", { status: 404 });
+  };
+  const keys = githubKeyLookup(() => kv, fetchFn, () => t);
+  assert.equal((await keys("alice", false)).length, 1);
+  assert.deepEqual(puts, ["sshkeys:v1:alice"]);
+  assert.deepEqual(await keys("nobody-here", false), []);
+  assert.deepEqual(await keys("nobody-here", true), []);           // (a fresh read within 10 minutes: the memory copy)
+  assert.deepEqual(puts, ["sshkeys:v1:alice"], "an empty key list was written to KV");
+  assert.equal(fetched.filter((u) => u.includes("nobody-here")).length, 1, "an unknown handle was fetched again at once");
+  t += 11 * 60_000;
+  assert.deepEqual(await keys("nobody-here", true), []);           // a key may have been added since: read again
+  assert.equal(fetched.filter((u) => u.includes("nobody-here")).length, 2);
+  assert.deepEqual(puts, ["sshkeys:v1:alice"]);
+  // GitHub down: the kept copy serves (two days at most); no copy: null
+  const down = githubKeyLookup(() => kv, async () => { throw new Error("down"); }, () => t + 36 * 3600_000);
+  assert.equal((await down("alice", false)).length, 1);
+  assert.equal(await down("carol", false), null);
 });
 
 test("a long malformed signature is refused at once", async () => {
