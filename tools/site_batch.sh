@@ -123,6 +123,12 @@ block() {  # $1 index, $2 reason, $3 seconds until it is tried again
   if (( $(date +%s) - AT[$1] > 7 * 86400 )); then VERDICT[$1]=rejected; REASON[$1]="$2 (waited a week)"
   else VERDICT[$1]=defer; REASON[$1]=$2; RETRY[$1]=$(( $(date +%s) + $3 )); fi
 }
+# Not the author's doing (main moved under the check, a refused push, state that could not be read): the file keeps its
+# receipt, and so its place, and is tried again. Only the author's own failures (Lean, the lint, the statement, the
+# rules) are rejections; a file rejected and sent again gets a new receipt (lib/submitcore.ts), behind those filed since.
+keep_place() {  # $1 index, $2 reason, $3 seconds until it is tried again (default 15 minutes)
+  VERDICT[$1]=defer; REASON[$1]=$2; RETRY[$1]=$(( $(date +%s) + ${3:-900} ))
+}
 N=0
 while IFS= read -r row; do
   SEQ+=("$(jq -r .seq <<< "$row")"); PATHS+=("$(jq -r .path <<< "$row")"); HANDLE+=("$(jq -r .handle <<< "$row")")
@@ -136,7 +142,7 @@ while IFS= read -r row; do
 done < <(jq -c '.files[]' <<< "$ans")
 log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
 START=$("${G[@]}" rev-parse refs/batch/main)
-results() {  # the report: landed / rejected / fault for every file
+results() {  # the report: landed / defer / rejected / fault for every file
   local i out=""
   for (( i = 0; i < N; i++ )); do
     if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
@@ -195,7 +201,7 @@ done
 # first. Batches: the map of every open batch's files; single pull requests: the site's list, which must be ORDER_MARGIN
 # newer than the receipt (the claim only gives such receipts; checked again here). Unreadable: everything waits.
 list_open_batches "$BC/open-queue" && build_open_paths "$BC/open-queue" "$BC/open-paths" || {
-  for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || REASON[$i]="the open batches could not be read (filing order)"; done
+  for (( i = 0; i < N; i++ )); do [[ -n ${VERDICT[$i]} ]] || keep_place "$i" "the open batches could not be read (filing order)"; done
   report; die "cannot read the open batches (filing order): the claim's files return to the queue" 4
 }
 : > "$BC/earliest.tsv"
@@ -311,7 +317,8 @@ plan() {  # $1 main as fetched: LANDED (indexes), or FLAGS_UNKNOWN=1
     for (( i = 0; i < N; i++ )); do
       [[ ${KIND[$i]} == "$kind" && ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || continue
       p=${PATHS[$i]}
-      if grep -qxF -- "$p" <<< "$changed"; then VERDICT[$i]=rejected; REASON[$i]="landed on main from a pull request while this file was checked"; continue; fi
+      # (checked again against main as it is now: already there, or a shorter proof to weigh)
+      if grep -qxF -- "$p" <<< "$changed"; then keep_place "$i" "$p changed on main while this file was checked: checked again"; continue; fi
       if [[ $p == proofs/* && ${STATUS[$i]} == A ]]; then
         flagged_on "$live" "$(basename "$p" .lean)"; fr=$?
         if (( fr == 2 )); then FLAGS_UNKNOWN=1; LANDED=(); return 0; fi
@@ -324,7 +331,7 @@ plan() {  # $1 main as fetched: LANDED (indexes), or FLAGS_UNKNOWN=1
           continue
         elif "${G[@]}" cat-file -e "$START:$pre" 2>/dev/null; then
           if grep -qxF -- "$pre" <<< "$changed" || ! "${G[@]}" cat-file -e "$live:$pre" 2>/dev/null; then
-            VERDICT[$i]=rejected; REASON[$i]="$pre changed on main while this file was checked: send it again"; continue
+            keep_place "$i" "$pre changed on main while this file was checked: checked again"; continue
           fi
         fi
       fi
@@ -372,8 +379,8 @@ if (( has_accepted )); then
     [[ -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"
     log "landed ${#LANDED[@]} files in $MERGED"
   else
-    for (( i = 0; i < N; i++ )); do   # not landed for a reason outside the files: back to the queue
-      [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && { VERDICT[$i]=fault; REASON[$i]="the push to main failed: tried again"; }
+    for (( i = 0; i < N; i++ )); do   # not landed for a reason outside the files: back to the queue, in its place
+      [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && keep_place "$i" "the push to main failed: tried again"
     done
   fi
 fi

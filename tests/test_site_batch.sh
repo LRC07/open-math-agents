@@ -179,14 +179,38 @@ echo "61 statements/l1.lean alice l1" | claim
 run || fail "lapsed: $(tail -5 "$fx/err")"
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "a lapsed claim landed"
 
-# 6. GitHub refuses the push: the accepted files go back to the queue.
+# 6. GitHub refuses the push: the accepted files go back to the queue, keeping their receipt (a deferral, not a fault:
+# the author did nothing wrong).
 setup
 printf '#!/bin/sh\necho "remote: internal error" >&2; exit 1\n' > "$fx/origin.git/hooks/pre-receive"; chmod +x "$fx/origin.git/hooks/pre-receive"
 echo "31 statements/p1.lean alice p1" | claim
 sleep() { :; }; export -f sleep
 run || fail "refused push: $(tail -5 "$fx/err")"
 unset -f sleep; rm -f "$fx/origin.git/hooks/pre-receive"
-[[ $(reported 31) == "fault the push to main failed"* && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "refused push: $(reported 31)"
+[[ $(reported 31) == "defer the push to main failed"* && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "refused push: $(reported 31)"
+jq -e 'select(.seq == 31 and (.retryAt | length > 0))' "$MOCK_SITE/reports.log" > /dev/null || fail "refused push: no retry time"
+
+# 6b. Main moves under the check (a proof's statement changes; another file's path is taken by a pull request): not the
+# author's doing, so both keep their receipts (deferred and checked again), nothing lands.
+setup
+cat > "$fx/check-moving.sh" <<EOF
+#!/usr/bin/env bash
+if [[ ! -f "$fx/moved" ]]; then
+  touch "$fx/moved"; d=\$(mktemp -d); git clone -q "file://$fx/origin.git" "\$d/c"
+  echo "s2 changed" > "\$d/c/statements/s2.lean"; echo "theirs" > "\$d/c/statements/m2.lean"
+  git -C "\$d/c" add -A && git -C "\$d/c" commit -qm "a pull request" && git -C "\$d/c" push -q origin main; rm -rf "\$d"
+fi
+exec bash "$fx/check.sh" "\$@"
+EOF
+rm -f "$fx/moved"
+claim <<'EOF'
+81 proofs/s2.lean bob proof-of-s2
+82 statements/m2.lean gina mine
+EOF
+CHECK="$fx/check-moving.sh" run || fail "main moved: $(tail -5 "$fx/err")"
+[[ $(reported 81) == "defer statements/s2.lean changed on main while this file was checked"* ]] || fail "main moved (statement): $(reported 81)"
+[[ $(reported 82) == "defer statements/m2.lean changed on main while this file was checked"* ]] || fail "main moved (path): $(reported 82)"
+[[ $(git --git-dir="$fx/origin.git" log -1 --format=%s main) == "a pull request" ]] || fail "main moved: something landed"
 
 # 7. The credit sweep: a landed file whose statement is old is credited; a proof of a fresh statement stays held.
 setup
