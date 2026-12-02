@@ -1,7 +1,7 @@
 import { guarded, json } from "@/lib/desk";
 import { verifyWorkflowToken } from "@/lib/ghoidc";
 import { getPrList } from "@/lib/submissions";
-import { PATH_RE, HANDLE_RE, earliestView, parseCredits, parseResults } from "@/lib/submitcore";
+import { PATH_RE, HANDLE_RE, QUEUE_BODY_MAX, earliestView, parseCredits, parseResults, readLimited } from "@/lib/submitcore";
 import { submitLive, submitStore } from "@/lib/submitenv";
 
 /** A receipt is claimed only once the merger's list of open pull requests is this much newer than it: the batch job then
@@ -11,7 +11,8 @@ const LEASE_SECONDS = 3600;     // a claim's files return to the queue if the jo
 const MAX_FILES = 200, MAX_BYTES = 8_000_000;
 
 /**
- * GET /api/queue: whether the site is live and how many receipts stand where (public).
+ * GET /api/queue: whether the site is live and how many receipts stand where (public; the counts are at most a minute
+ * old, per isolate: D1SubmitStore.counts).
  * GET /api/queue?view=earliest&paths=<file>,...&by=<author>: for each file, the earliest receipt not yet landed or
  * rejected from another author (the batch job's filing order: an earlier receipt goes before a later pull request);
  * nothing while the site is not live (lib/submitcore.ts earliestView).
@@ -40,8 +41,12 @@ async function get(req: Request) {
 async function post(req: Request) {
   const store = submitStore();
   if (!store) return json({ error: "submissions_not_enabled" }, 503);
-  const b = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!b || typeof b !== "object") return json({ error: "bad_request" }, 400);
+  // (read before the token can be checked, which it carries: so no more than a report's worth)
+  const text = await readLimited(req, QUEUE_BODY_MAX);
+  if (text === null) return json({ error: "too_large" }, 413);
+  let b: Record<string, unknown> | null = null;
+  try { b = JSON.parse(text) as Record<string, unknown> | null; } catch { b = null; }
+  if (!b || typeof b !== "object" || Array.isArray(b)) return json({ error: "bad_request" }, 400);
   const claims = await verifyWorkflowToken(b.oidc);
   if (!claims || claims.workflow_ref !== `${claims.repository}/.github/workflows/batch-pr.yml@refs/heads/main`) {
     return json({ error: "unauthorized" }, 401);

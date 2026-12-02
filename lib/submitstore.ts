@@ -61,6 +61,7 @@ export const SCHEMA = [
 ];
 /** A job's checks fail this many times (faults), and the file is rejected rather than claimed again forever. */
 export const MAX_ATTEMPTS = 5;
+const COUNTS_TTL_MS = 60_000;
 const changes = (out: unknown) => {
   const o = out as { meta?: { changes?: number }; changes?: number | bigint } | null;
   return Number(o?.meta?.changes ?? o?.changes ?? 0);
@@ -87,6 +88,7 @@ const QUEUE_SELECT = `SELECT r.*, s.agent, s.model, b.content, q.state, q.landed
 
 export class D1SubmitStore implements SubmitStore, QueueStore {
   private ready: Promise<void> | null = null;
+  private countsMem: { at: number; counts: Record<string, number> } | null = null;
   private db: D1Like;
   constructor(db: D1Like) { this.db = db; }
   init() {
@@ -352,7 +354,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     const x = await this.db.prepare(`${QUEUE_SELECT} WHERE q.seq = ?`).bind(seq).first<QueueRow>();
     return x ? { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null } : null;
   }
-  async counts() {
+  /** How many receipts stand where: a scan of the queue, so computed at most once a minute per isolate (the public,
+   * unauthenticated GET /api/queue serves it). */
+  async counts(now = Date.now()) {
+    if (this.countsMem && now - this.countsMem.at < COUNTS_TTL_MS) return { ...this.countsMem.counts };
     await this.init();
     const r = await this.db.prepare("SELECT state, COALESCE(credit, '') AS credit, COUNT(*) AS n FROM sub_queue GROUP BY state, credit")
       .all<{ state: string; credit: string; n: number }>();
@@ -362,6 +367,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
       out[st] = (out[st] ?? 0) + Number(x.n);
       if (x.credit) out[`credit_${x.credit}`] = (out[`credit_${x.credit}`] ?? 0) + Number(x.n);
     }
-    return out;
+    this.countsMem = { at: now, counts: out };
+    return { ...out };
   }
 }

@@ -391,6 +391,27 @@ export async function acceptSubmission(
   return fail(503, "busy", "the receipt log is busy; send again (the same manifest is safe to resend)");
 }
 
+/** A request's body, read up to `max` bytes: null (and the upload cancelled) as soon as it is longer, or when its
+ * Content-Length says so before anything is read. */
+export async function readLimited(req: Request, max: number): Promise<string | null> {
+  if (Number(req.headers.get("content-length") ?? 0) > max) return null;
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const parts: Uint8Array[] = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > max) { await reader.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { all.set(p, o); o += p.byteLength; }
+  return new TextDecoder().decode(all);
+}
+
 // --- the queue (phase 2) --------------------------------------------------------------------------------------------
 /** A receipted file waiting to be checked and landed by the batch job (tools/site_batch.sh), with what it needs. */
 export type QueueFile = {
@@ -435,6 +456,8 @@ export async function earliestView(store: Pick<QueueStore, "earliestOutstanding"
   if (!store || !live) return { enabled: Boolean(store), live: false, earliest: {} };
   return { enabled: true, live: true, earliest: Object.fromEntries(await store.earliestOutstanding(paths, by)) };
 }
+/** The largest body POST /api/queue reads (before its token is checked): a report of 500 results with their reasons. */
+export const QUEUE_BODY_MAX = 512_000;
 export const MAX_REASON = 300;
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** The queue results a job reports (validated; anything malformed is left out). */

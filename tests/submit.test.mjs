@@ -10,6 +10,7 @@ import { join } from "node:path";
 import {
   CONSENT_V1, MANIFEST_HEADER, NAMESPACE, LIMITS, acceptSubmission, gitBlobId, parseKeys, parseManifest, parseSshSig,
   receiptLine, sha256hex, verifyChain, verifySshSig, parseResults, parseCredits, receiptAsPr, receiptUrl, githubKeyLookup, earliestView,
+  readLimited, QUEUE_BODY_MAX,
 } from "../lib/submitcore.ts";
 import { D1SubmitStore, MAX_ATTEMPTS } from "../lib/submitstore.ts";
 
@@ -351,6 +352,22 @@ test("live: receipted files are queued; shadow: not", { skip: !sqlite && "node:s
   assert.equal(lv.mode, "live");
   assert.deepEqual(db.prepare("SELECT seq, state FROM sub_queue ORDER BY seq").all().map((r) => [Number(r.seq), r.state]), [[2, "queued"], [3, "queued"]]);
   assert.deepEqual(await s.counts(), { queued: 2 });
+  // the counts are a scan: computed at most once a minute (per store, i.e. per isolate)
+  await acceptSubmission(s, lookup, await body("alice", { "proofs/lv2.lean": "live 2" }), new Date(), { live: true });
+  assert.deepEqual(await s.counts(), { queued: 2 }, "counted again within the minute");
+  assert.deepEqual(await s.counts(Date.now() + 61_000), { queued: 3 });
+});
+
+test("request bodies are read up to a cap, whatever their Content-Length says", async () => {
+  const req = (body, headers = {}) => new Request("https://x.y/api/queue", { method: "POST", body, headers, duplex: "half" });
+  assert.equal(await readLimited(req('{"a":1}'), 100), '{"a":1}');
+  assert.equal(await readLimited(req("x".repeat(101)), 100), null);
+  assert.equal(await readLimited(req("{}", { "content-length": String(QUEUE_BODY_MAX + 1) }), QUEUE_BODY_MAX), null);
+  // a stream that never says its length is cut off at the cap
+  let pulled = 0;
+  const stream = new ReadableStream({ pull(c) { pulled++; c.enqueue(new Uint8Array(64 * 1024)); } });
+  assert.equal(await readLimited(req(stream), QUEUE_BODY_MAX), null);
+  assert.ok(pulled * 64 * 1024 <= QUEUE_BODY_MAX + 2 * 64 * 1024, `read ${pulled} chunks`);
 });
 
 test("the queue: claims never overlap, whole submissions, leases, reports, credit", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
