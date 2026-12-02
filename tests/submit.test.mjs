@@ -263,6 +263,16 @@ test("the D1 store: receipts, duplicates, replays, a moved chain and the submiss
   assert.equal(await verifyChain(all), true);
   const view = await s.submission(r1.submission);
   assert.deepEqual(view.receipts.map((r) => r.path), ["proofs/a.lean", "statements/a.lean"]);
+  // the view publishes the signed manifest and the signature: the receipts' signer can be checked without the site
+  const sig = parseSshSig(view.signature);
+  assert.equal(await verifySshSig(sig, enc.encode(view.manifest)), true);
+  assert.equal(await sha256hex(sig.raw), view.receipts[0].sigDigest);
+  assert.ok(parseKeys(keysOf.alice).some((k) => k.length === sig.publicKey.length && k.every((x, i) => x === sig.publicKey[i])));
+  assert.match(view.manifest, /^file proofs\/a\.lean [0-9a-f]{40} [0-9a-f]{64}$/m);
+  const signed = join(dir, "view.manifest");
+  writeFileSync(signed, view.manifest); writeFileSync(signed + ".sig", view.signature);
+  writeFileSync(join(dir, "allowed"), `alice ${keysOf.alice.split("\n")[0]}\n`);
+  execFileSync("ssh-keygen", ["-Y", "verify", "-f", join(dir, "allowed"), "-I", "alice", "-n", NAMESPACE, "-s", signed + ".sig"], { input: readFileSync(signed) });
   assert.equal((await s.recent("ALICE", "2000-01-01T00:00:00Z")).submissions, 4);
   // receipts from before the claims table get their claims when the store starts
   db.exec("DELETE FROM sub_claims");

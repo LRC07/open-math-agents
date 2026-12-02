@@ -1,7 +1,7 @@
 import { guarded, json } from "@/lib/desk";
 import { submitStore } from "@/lib/submitenv";
 
-/** One submission: who sent it, when, its files' receipts and what the door left out (and why). */
+/** One submission: who sent it, when, the signed manifest and its signature, its files' receipts and what the door left out (and why). */
 async function get(_req: Request, ctx: { params: Promise<{ id: string }> }) {
   const store = submitStore();
   if (!store) return json({ error: "submissions_not_enabled" }, 503);

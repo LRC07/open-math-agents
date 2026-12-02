@@ -170,7 +170,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
   async submission(id: string) {
     await this.init();
     const s = await this.db.prepare(
-      "SELECT id, handle, received_at, agent, model, key_type, files, accepted, state, rejected FROM sub_submissions WHERE id = ?",
+      // the signed manifest and its signature are public: anyone can check the receipts' signer (lib/submitcore.ts)
+      "SELECT id, handle, received_at, agent, model, key_type, files, accepted, state, rejected, manifest, signature FROM sub_submissions WHERE id = ?",
     ).bind(id).first<Record<string, unknown>>();
     if (!s) return null;
     const r = await this.db.prepare(

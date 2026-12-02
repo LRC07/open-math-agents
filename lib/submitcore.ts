@@ -5,8 +5,11 @@
  * git blob id and SHA-256, signed with `ssh-keygen -Y sign -n lefttosolve-submit` by a key its owner has on GitHub
  * (https://github.com/<handle>.keys). The site checks it at the door (cheap checks only: no Lean), stores each new file
  * once (content-addressed) and appends one RECEIPT per file to a public hash chain: who sent which file first, which
- * anyone can recompute from GET /api/receipts and which is meant to be mirrored to git, so first-solve order never
- * rests on trusting the site.
+ * anyone can recompute from GET /api/receipts. Each receipt names the SHA-256 of its submission's signature, and
+ * GET /api/submissions/<id> publishes the signed manifest and the signature: anyone can check that the handle's key
+ * signed those exact files (ssh-keygen -Y verify -n lefttosolve-submit, against https://github.com/<handle>.keys) and
+ * when the sender says it signed them. The ORDER of receipts is the site's word: it is fixed once published (each
+ * receipt names the hash before it, so a mirror of the chain detects any later rewrite), not before.
  *
  * This module is pure (no Workers imports) so it can be tested with node --test; lib/submitstore.ts keeps it in D1.
  */
@@ -476,7 +479,7 @@ export const PROTOCOL = {
   sign: `ssh-keygen -Y sign -f <a key on https://github.com/<handle>.keys> -n ${NAMESPACE} manifest  (Ed25519, ECDSA or RSA with SHA-2)`,
   post: "POST /api/submit with JSON {manifest, signature (the armored text), files: {<path>: <UTF-8 content>}}",
   receipts: "GET /api/receipts?after=<seq>&limit=<n>: each receipt's line and SHA-256; each line names the hash before it",
-  status: "GET /api/submissions/<id> (or /r/<seq>): each receipt's state once live: queued, landed (with the commit on main) or rejected (with the reason)",
+  status: "GET /api/submissions/<id> (or /r/<seq>): the signed manifest and its signature (check them with ssh-keygen -Y verify; the SHA-256 of the signature's decoded bytes is each receipt's sig digest) and each receipt's state once live: queued, landed (with the commit on main) or rejected (with the reason)",
   limits: LIMITS,
   paths: PATH_RE.source,
 };
