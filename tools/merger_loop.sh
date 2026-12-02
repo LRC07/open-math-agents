@@ -138,6 +138,7 @@ source "$ROOT/base/tools/merger_pick.sh" || exit 1
 source "$ROOT/base/tools/merger_batch_dispatch.sh" || exit 1
 source "$ROOT/base/tools/merger_backoff.sh" || exit 1
 source "$ROOT/base/tools/flagged_hold.sh" || exit 1   # flagged statements: proofs held (verdict_one.sh)
+source "$ROOT/base/tools/site_receipt.sh" || exit 1   # site submissions, step 3: yield to earlier site receipts
 ORDER_DIR=""; ORDER_ROWS="$ROOT/review-rows"
 ORDER_SEQ=0; ORDER_ADMIT_AFTER=0; LAST_ORDER_RETRY=0
 prepare_merger_order || echo "merger: review journal unavailable, will retry before admitting work" >&2
@@ -663,9 +664,41 @@ publish_pending() {  # the open pull requests, by problem id (their title), to t
   jq -e '.ok == true' <<< "$reply" >/dev/null || return 1
   echo "$(date -u +%H:%M:%S) pending: published $(jq -c '{items,prs}' <<< "$reply")" >> "$ROOT/merger_out.txt"
 }
+# site_hold_save <pr> <head> <worker dir>: after a worker, the wait before the site is asked again about a head that
+# verdict_one.sh held for an earlier site receipt (or, live switch on, for no trusted answer): OMA_SITE_YIELD_RECHECK
+# seconds (600) at the first hold, doubled at each hold of the same head up to OMA_SITE_YIELD_RECHECK_MAX (3600).
+# Any other outcome forgets the head's wait.
+site_hold_save() {
+  local f="$ROOT/sitehold/$2" n=0 base=${OMA_SITE_YIELD_RECHECK:-600} max=${OMA_SITE_YIELD_RECHECK_MAX:-3600} wait p t
+  if [[ -e $3/order_hold.flag ]] && grep -q '^held: site receipt ' "$3/log.txt" 2>/dev/null; then
+    [[ $base =~ ^[0-9]{1,5}$ ]] || base=600; [[ $max =~ ^[0-9]{1,6}$ ]] || max=3600
+    read -r p n t < "$f" 2>/dev/null && [[ $n =~ ^[1-9][0-9]{0,3}$ ]] || n=0
+    (( n < 1000 )) && n=$(( n + 1 ))
+    wait=$base; for (( t = 1; t < n && wait < max; t++ )); do wait=$(( wait * 2 )); done
+    (( wait > max )) && wait=$max
+    mkdir -p "$ROOT/sitehold" && printf '%s %s %s\n' "$1" "$n" "$(( $(date -u +%s) + wait ))" > "$f.tmp" && mv -f "$f.tmp" "$f" ||
+      rm -f "$f.tmp"
+    echo "$(date -u +%H:%M:%S) #$1: held for an earlier site receipt (hold $n), asked again in ${wait}s" >> "$ROOT/vlog.txt"
+  else
+    rm -f "$f"
+  fi
+  return 0
+}
 verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot, $7 conclusion, $8 title, $9 mode
   local ID="$1" SHA="$2" ATT="$3" URL="$4" OLD="$5" B="$ROOT/base_$6" W="$ROOT/work_$6" CONC="$7" TITLE="$8" MODE="${9:-}" PR
   rm -rf "$W" && mkdir -p "$W" && ln -s "$B" "$W/base" || return 1
+  # Held for an earlier site receipt (verdict_one.sh, tools/site_receipt.sh) at this head: no worker, no API read and
+  # no site read until the wait saved in sitehold/<head> has passed (site_hold_save below); then verdict_one.sh asks the
+  # site again. The switch turned off on main (.github/merger-site-yield) ends every wait at once.
+  local SHP SHN SHT
+  if [[ -e "$ROOT/sitehold/$SHA" ]] && declare -F site_yield_on >/dev/null &&
+     site_yield_on "$ROOT/base/.github/merger-site-yield" &&
+     read -r SHP SHN SHT < "$ROOT/sitehold/$SHA" 2>/dev/null &&
+     [[ $SHP =~ ^[1-9][0-9]{0,11}$ && $SHN =~ ^[1-9][0-9]{0,3}$ && $SHT =~ ^[1-9][0-9]{9}$ ]] &&
+     (( $(date -u +%s) < SHT )); then
+    echo "$(date -u +%H:%M:%S) #$SHP run $ID.$ATT: held for an earlier site receipt (hold $SHN), asked again in $(( SHT - $(date -u +%s) ))s, no verdict yet" >> "$ROOT/vlog.txt"
+    rm -f "$ROOT/done/$ID.$ATT"; return 0
+  fi
   # green = accepted, but only for a run of the current check-proof (it ends with the step "Fail unless accepted"):
   # an old copy of the workflow on another branch is green whatever the verdict and is titled with the PR title, so
   # its title must never be trusted; those runs (and anything unusual) go through the artifact, whose pr.txt is the
@@ -768,7 +801,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
   fi
   local VT0; VT0=$(date +%s)
   ( cd "$W" && VERDICT_MODE="$MODE" OMA_GONE_DIR="$ROOT/gone-prs" RELINT="$W/relint.json" RUN_ID="$ID" RUN_ATTEMPT="$ATT" HEAD_SHA="$SHA" RUN_URL="$URL" REMERGE="$RM" \
-      timeout 900 bash "$B/tools/verdict_one.sh" ) > "$W/log.txt" 2>&1
+      OMA_SITE_YIELD_DIR="$ROOT/siteyield" timeout 900 bash "$B/tools/verdict_one.sh" ) > "$W/log.txt" 2>&1
   local RC=$? SUM VT; VT=$(( $(date +%s) - VT0 ))
   # GitHub health for the dispatcher's back-off (tools/merger_backoff.sh)
   if declare -F github_backoff_record >/dev/null; then github_backoff_record "$RC" "$W/log.txt" || true; fi
@@ -780,6 +813,7 @@ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot
     if [ "$NC" -lt 3 ]; then rm -f "$ROOT/done/$ID.$ATT"; echo "$ID" >> "$ROOT/watch.txt"; touch "$W/rerun.flag"; SUM="$SUM (comment refused, retried later)"; fi
   fi
   echo "$SUM"
+  if declare -F site_hold_save >/dev/null; then site_hold_save "$PR" "$SHA" "$W"; fi
   # readable while the job runs (the job log is not): the last lines of each verdict go to the saved state (state_save)
   { echo "$(date -u +%H:%M:%S) $SUM"; [ "$RC" = 0 ] || tail -n 4 "$W/log.txt" | cut -c1-300 | sed 's/^/    /'; } >> "$ROOT/vlog.txt"
   if [[ -e "$W/writer-pending.flag" ]]; then

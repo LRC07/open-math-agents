@@ -67,6 +67,8 @@ jobs:
         run: python3 -I tests/test_review_vote.py && python3 -I tests/test_proposal_vote.py
       - name: Shortest-proof rule before compiling (prooflen, batch prepare); proofs filed early closed for good
         run: python3 -I tests/test_prooflen.py && bash tests/test_batch_prepare.sh && python3 -I tests/test_filed_early.py
+      - name: Site submissions, step 3 (the merger yields to earlier site receipts; switch .github/merger-site-yield)
+        run: python3 -I tests/test_site_receipt_yield.py && bash tests/test_merger_site_hold.sh
       - name: GitHub read retries and gone-PR detection
         run: bash tests/test_gh_get.sh && bash tests/test_merger_gone.sh
       - name: Trusted review queue

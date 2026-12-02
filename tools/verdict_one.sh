@@ -396,6 +396,29 @@ fi
 tick lint
 case "$VERDICT" in
   accepted)
+    # Site submissions, step 3 (tools/site_receipt.sh; switch .github/merger-site-yield on main, off by default): an
+    # earlier receipt of the site on the same path, from another author, goes first while the site's live switch is on.
+    # Held, not rejected: the run is not marked done (order_hold.flag) and the merger asks again later, with a growing
+    # wait (merger_loop.sh, sitehold/); one waiting comment per pull request. A failed read holds only while live.
+    if source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh" &&
+       site_yield_on "${GITHUB_WORKSPACE:-.}/base/.github/merger-site-yield"; then
+      tick siteyield
+      SITE_HOLD="" SITE_RECEIPT=""
+      if ! SITE_RECEIPT=$(site_receipt_check "$FPATH" "$(jq -r '.user.login // empty' pr.json)" \
+                          "$(jq -r '.created_at // empty' pr.json)"); then
+        SITE_HOLD="held: site receipt check failed for $FPATH (live switch on), asked again later"
+      elif [[ $SITE_RECEIPT == earlier\ * ]]; then
+        read -r _ SITE_SEQ SITE_AT <<< "$SITE_RECEIPT"
+        SITE_HOLD="held: site receipt $SITE_SEQ ($SITE_AT) has $FPATH before this pull request"
+        site_receipt_comment_once "$PR" "Waiting: an earlier submission received by the site (receipt $SITE_SEQ, [/r/$SITE_SEQ](${OMA_SITE:-https://lefttosolve.com}/r/$SITE_SEQ)) has \`$FPATH\` too, received $SITE_AT, before this pull request was opened. It goes first: once it lands, this file is on main and this pull request cannot merge; if it is rejected, this pull request is merged in its turn. Nothing to do for now; this is said once."
+      fi
+      if [[ -n $SITE_HOLD ]]; then
+        if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
+          { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
+        fi
+        touch order_hold.flag; echo "$SITE_HOLD"; exit 0
+      fi
+    fi
     if [[ -n ${OMA_ORDER_TICKET:-} && ${OMA_ORDER_MODE:-off} != off ]]; then
       tick orderstart
       if ORDER_RESULT=$(python3 -I base/tools/merger_turn.py "$OMA_ORDER_MODE" "$OMA_ORDER_TICKET" "$FPATH"); then
