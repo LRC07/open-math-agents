@@ -167,14 +167,12 @@ report() {
 declare -a LANDED_AT=()
 
 # --- landed earlier (a report lost, or a lapsed claim's push): its commit on main names the receipt -------------------
-# One scan of main since the oldest receipt of the claim; the commit must hold the receipt's bytes at its path. Its
+# One scan of main's history (all of it: see "receipt numbers" below); the commit must hold the receipt's bytes at its path. Its
 # status (a new file, or a shorter proof replacing one) comes from that commit, whatever main holds there now. Only
 # this job's own landings count: a "[site] N files (claim c...)" commit with one parent, authored and committed by the
 # job's identity. A Receipt: line anywhere else (a pull request's message, a merge) is not believed: it would credit
 # a file a second time, or for someone else.
-oldest=$(printf '%s\n' "${AT[@]}" | sort -n | head -1)
-"${G[@]}" log --first-parent --since="$(date -u -d "@$(( ${oldest:-0} - 3600 ))" +%Y-%m-%dT%H:%M:%SZ)" \
-  --format='%H%x09%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' -E --grep='^Receipt: [0-9]+ ' "$START" -- 2>/dev/null |
+"${G[@]}" log --first-parent --format='%H%x09%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' -E --grep='^Receipt: [0-9]+ ' "$START" -- 2>/dev/null |
   awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" \
     '$2 ~ /^[0-9a-f]+$/ && length($2) == 40 && $3 == n && $4 == e && $5 == n && $6 == e &&
      $7 ~ /^\[site\] [0-9]+ files \(claim c[0-9]+\)$/ { print "@" $1 }' > "$BC/site-commits" || true
@@ -183,6 +181,19 @@ while read -r line; do
   c=${line#@}
   "${G[@]}" log -1 --format=%B "$c" | sed -nE "s/^Receipt: ([0-9]+) ([^ ]+) .*/\1 \2 $c/p" >> "$BC/landed-receipts"
 done < "$BC/site-commits"
+# Receipt numbers: a number that already landed on main must name the same file (path and bytes). The site assigns
+# them in its database; restored to an earlier state (D1 Time Travel), it would hand the numbers since out again, to
+# other files. Then nothing lands, nothing is reported (the claim lapses; every run stops here) until the site's log is
+# put right (docs/site-submissions.md): landing would put two files under one receipt's link and credit.
+reused=""
+for (( i = 0; i < N; i++ )); do
+  while read -r _ lp lc; do
+    if [[ $lp != "${PATHS[$i]}" || $("${G[@]}" rev-parse -q --verify "$lc:$lp" 2>/dev/null) != "${BLOB[$i]}" ]]; then
+      reused+="receipt ${SEQ[$i]} (${PATHS[$i]}) landed on main as $lp in $lc; "
+    fi
+  done < <(awk -v s="${SEQ[$i]}" '$1 == s' "$BC/landed-receipts")
+done
+[[ -z $reused ]] || die "the site's receipt numbers are reused (its database restored?): ${reused}nothing lands until it is put right" 5
 for (( i = 0; i < N; i++ )); do
   [[ -z ${VERDICT[$i]} ]] || continue
   c=$(awk -v s="${SEQ[$i]}" -v p="${PATHS[$i]}" '$1 == s && $2 == p { print $3; exit }' "$BC/landed-receipts")

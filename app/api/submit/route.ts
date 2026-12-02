@@ -1,6 +1,6 @@
 import { guarded, json } from "@/lib/desk";
 import { acceptSubmission, LIMITS, PROTOCOL, readLimited } from "@/lib/submitcore";
-import { githubKeys, submitLive, submitStore } from "@/lib/submitenv";
+import { githubKeys, submitLive, submitSeqFloor, submitStore } from "@/lib/submitenv";
 
 /**
  * Submissions through the site: signed, checked at the door, stored, receipted (lib/submitcore.ts); while the site is
@@ -21,7 +21,7 @@ async function post(req: Request) {
   let body: unknown;
   try { body = JSON.parse(text); } catch { return json({ error: "bad_request", hint: "the body must be JSON" }, 400); }
   if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_request" }, 400);
-  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, new Date(), { live: await submitLive() });
+  const out = await acceptSubmission(store, githubKeys, body as Record<string, unknown>, new Date(), { live: await submitLive(), seqFloor: submitSeqFloor() });
   const { status, ...rest } = out;
   return json(rest, status);
 }

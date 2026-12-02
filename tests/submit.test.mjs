@@ -157,6 +157,15 @@ test("the door: the chain moved meanwhile, so the receipts are sealed again; Git
   assert.deepEqual([down.status, down.error], [503, "keys_unavailable"]);
 });
 
+test("the door: no receipt below the receipt-number floor (a restored database)", async () => {
+  const s = new MemStore();
+  assert.equal((await acceptSubmission(s, lookup, await body("alice", { "proofs/f1.lean": "f1" }))).ok, true);
+  const behind = await acceptSubmission(s, lookup, await body("alice", { "proofs/f2.lean": "f2" }), new Date(), { seqFloor: 5 });
+  assert.deepEqual([behind.status, behind.error], [503, "receipt_log_behind"]);
+  assert.equal(s.receipts.length, 1);
+  assert.equal((await acceptSubmission(s, lookup, await body("alice", { "proofs/f3.lean": "f3" }), new Date(), { seqFloor: 1 })).ok, true);
+});
+
 test("the door: rate limits per hour and per day", async () => {
   const s = new MemStore();
   const now = new Date();

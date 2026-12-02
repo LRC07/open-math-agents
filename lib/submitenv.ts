@@ -34,5 +34,14 @@ export async function submitLive(): Promise<boolean> {
   liveMem = { at: Date.now(), live };
   return live;
 }
+/**
+ * SUBMIT_SEQ_FLOOR (optional, a number): no receipt is issued while the log's last number is below it. Set after the
+ * database is restored to an earlier state, to the last receipt number ever published, until the receipts since are put
+ * back (docs/site-submissions.md); 0 or unset: no floor.
+ */
+export function submitSeqFloor(): number {
+  const v = Number((env as unknown as { SUBMIT_SEQ_FLOOR?: string }).SUBMIT_SEQ_FLOOR ?? 0);
+  return Number.isSafeInteger(v) && v > 0 ? v : 0;
+}
 /** The SSH keys of a GitHub account, kept in memory and DESK_KV (lib/submitcore.ts githubKeyLookup). */
 export const githubKeys = githubKeyLookup(kv);

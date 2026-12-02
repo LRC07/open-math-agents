@@ -296,7 +296,7 @@ const fail = (status: number, error: string, hint?: string): SubmitResult => ({ 
 /** Everything the door checks, then the receipts. `files` maps each path to its content (UTF-8 text). */
 export async function acceptSubmission(
   store: SubmitStore, keys: KeyLookup,
-  body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(), opts: { live?: boolean } = {},
+  body: { manifest?: unknown; signature?: unknown; files?: unknown }, now = new Date(), opts: { live?: boolean; seqFloor?: number } = {},
 ): Promise<SubmitResult> {
   // live (phase 2, the site's switch): the receipted files are queued for the batch job, which checks and lands them and
   // credits their authors; shadow: receipted only (the sender's pull request does the rest)
@@ -370,6 +370,11 @@ export async function acceptSubmission(
       keyType: keyType(sig.publicKey), files: m.files.length, accepted: fresh.length, state: mode, rejected,
     };
     let prev = await store.head();
+    // the receipt numbers already handed out reach at least the floor (SUBMIT_SEQ_FLOOR, set after a database restore):
+    // below it, the numbers since the restored state would be handed out again, to other files
+    if (opts.seqFloor && prev.seq < opts.seqFloor) {
+      return fail(503, "receipt_log_behind", "the receipt log is being restored; send again later (nothing was received)");
+    }
     const receipts: Receipt[] = [];
     for (const { f } of fresh) {
       const r = await sealReceipt({ seq: prev.seq + 1, receivedAt, handle: m.handle, path: f.path, gitBlob: f.gitBlob, sha256: f.sha256, submission: id, sigDigest, prevHash: prev.hash });

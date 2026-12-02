@@ -198,6 +198,27 @@ run || fail "forged receipt lines: $(tail -5 "$fx/err")"
 [[ $(reported 9) == "rejected already on main" && $(reported 10) == "rejected already on main" ]] || fail "a forged Receipt line was believed: $(reported 9) / $(reported 10)"
 ! jq -e 'select(.receipt == 9 or .receipt == 10)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 || fail "a forged Receipt line was credited"
 
+# 5f. A receipt number that already landed on main for another file (the site's database restored): the run stops,
+# nothing lands, nothing is reported.
+setup
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; printf '%s' "first" > "$d/c/statements/rs1.lean"; git -C "$d/c" add -A
+bot -C "$d/c" commit -qm "$(printf '[site] 1 files (claim c4)\n\nReceipt: 12 statements/rs1.lean alice')" && git -C "$d/c" push -q origin main; rm -rf "$d"
+before=$(git --git-dir="$fx/origin.git" rev-parse main)
+claim <<'EOF'
+12 statements/rs2.lean bob second
+13 statements/rs3.lean bob third
+EOF
+rc=0; run || rc=$?
+[[ $rc == 5 && $(git --git-dir="$fx/origin.git" rev-parse main) == "$before" && ! -s $MOCK_SITE/reports.log ]] || fail "a reused receipt number: rc $rc, $(cat "$MOCK_SITE/reports.log" 2>/dev/null)"
+grep -q "receipt numbers are reused" "$fx/err" || fail "a reused receipt number: $(tail -2 "$fx/err")"
+# the same number for the same path but other bytes: reused too
+setup
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; printf '%s' "first" > "$d/c/statements/rs1.lean"; git -C "$d/c" add -A
+bot -C "$d/c" commit -qm "$(printf '[site] 1 files (claim c5)\n\nReceipt: 12 statements/rs1.lean alice')" && git -C "$d/c" push -q origin main; rm -rf "$d"
+echo "12 statements/rs1.lean bob other-bytes" | claim
+rc=0; run || rc=$?
+[[ $rc == 5 ]] || fail "a reused receipt number (same path, other bytes): rc $rc"
+
 # 5c. A statement deferred by the filing order holds its proof in the same claim back with it.
 setup
 jq -n --arg early "$(ago 7200)" '{asOf: "2099-01-01T00:00:00Z", earliest: {"statements/n5.lean": {pr: 55, by: "eve", since: $early}}}' > "$MOCK_SITE/earliest.json"
