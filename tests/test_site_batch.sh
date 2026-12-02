@@ -52,12 +52,13 @@ setup() {   # main: statements/old.lean and statements/s2.lean, long on main; th
   main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 }
 ago() { date -u -d "@$(( $(date +%s) - $1 ))" +%Y-%m-%dT%H:%M:%S.000Z; }
-claim() {   # "<seq> <path> <handle> <content>" lines on stdin -> claim.json (received an hour ago)
-  local seq p h c out="" b s
+claim() {   # "<seq>[/<submission>] <path> <handle> <content>" lines on stdin -> claim.json (received an hour ago; each
+  local seq p h c out="" b s sub   # receipt its own submission "s<seq>" unless one is named)
   while read -r seq p h c; do
+    sub=s${seq%%/*}; [[ $seq == */* ]] && sub=${seq#*/}; seq=${seq%%/*}
     b=$(printf '%s' "$c" | git hash-object --stdin); s=$(printf '%s' "$c" | sha256sum | cut -d' ' -f1)
     out+=$(jq -nc --argjson q "$seq" --arg p "$p" --arg h "$h" --arg c "$c" --arg b "$b" --arg s "$s" --arg at "${AT:-$(ago 3600)}" \
-      '{seq: $q, path: $p, gitBlob: $b, sha256: $s, content: $c, handle: $h, receivedAt: $at, submission: ("s" + ($q | tostring)), agent: "test-agent", model: "test-model"}')
+      --arg sub "$sub" '{seq: $q, path: $p, gitBlob: $b, sha256: $s, content: $c, handle: $h, receivedAt: $at, submission: $sub, agent: "test-agent", model: "test-model"}')
     out+=$'\n'
   done
   jq -sc '.' <<< "$out" > "$MOCK_SITE/claim.json"
@@ -74,7 +75,7 @@ run || fail "not live: $(tail -3 "$fx/err")"
 setup
 claim <<'EOF'
 1 statements/n1.lean alice n1-statement
-2 proofs/n1.lean alice proof-of-n1
+2/s1 proofs/n1.lean alice proof-of-n1
 3 proofs/s2.lean bob proof-of-s2
 4 proofs/orphan.lean carol orphan
 5 proofs/s2.lean dave another-proof-of-s2
@@ -116,6 +117,29 @@ run || fail "filing order: $(tail -5 "$fx/err")"
 jq -e 'select(.seq == 11 and (.retryAt | length > 0))' "$MOCK_SITE/reports.log" > /dev/null || fail "a deferral without its time"
 [[ $(reported 13) == landed* ]] || fail "a later pull request held a receipt back: $(reported 13)"
 
+# 3b. Filed early (the pull requests' rule): a proof received before its statement reached main is rejected, whether
+# the statement landed since (late) or comes in this claim from another submission (n7); a proof of a statement long on
+# main (s2), or one in its own submission (n1 above), is not.
+setup
+d=$(mktemp -d); git clone -q "file://$fx/origin.git" "$d/c"; echo "late" > "$d/c/statements/late.lean"
+git -C "$d/c" add -A && git -C "$d/c" commit -qm "late statement" && git -C "$d/c" push -q origin main; rm -rf "$d"
+claim <<'EOF'
+91 proofs/late.lean alice proof-of-late
+92 statements/n7.lean alice n7
+93 proofs/n7.lean bob proof-of-n7
+94 proofs/s2.lean carol proof-of-s2
+EOF
+run || fail "filed early: $(tail -5 "$fx/err")"
+[[ $(reported 91) == "rejected filed early: received before its prerequisite statements/late.lean was on main"* ]] || fail "filed early (landed since): $(reported 91)"
+[[ $(reported 93) == "rejected filed early: received before its prerequisite statements/n7.lean"* ]] || fail "filed early (another submission): $(reported 93)"
+[[ $(reported 92) == landed* && $(reported 94) == landed* ]] || fail "filed early held back others: $(reported 92) / $(reported 94)"
+# the same proof sent again (a new receipt, received after the statement reached main) is not filed early
+AT=$(ago 0) claim <<'EOF'
+95 proofs/late.lean alice proof-of-late
+EOF
+run || fail "sent again: $(tail -5 "$fx/err")"
+[[ $(reported 95) == landed* ]] || fail "sent again after the statement: $(reported 95)"
+
 # 4. A list of open pull requests not yet newer than the files: they go back to the queue.
 setup; echo '{"asOf": "2026-11-30T00:00:00Z", "earliest": {}}' > "$MOCK_SITE/earliest.json"
 echo "21 statements/w1.lean alice w1" | claim
@@ -156,7 +180,7 @@ setup
 jq -n --arg early "$(ago 7200)" '{asOf: "2099-01-01T00:00:00Z", earliest: {"statements/n5.lean": {pr: 55, by: "eve", since: $early}}}' > "$MOCK_SITE/earliest.json"
 claim <<'EOF'
 51 statements/n5.lean alice n5
-52 proofs/n5.lean alice proof-of-n5
+52/s51 proofs/n5.lean alice proof-of-n5
 EOF
 run || fail "deferred statement: $(tail -5 "$fx/err")"
 [[ $(reported 51) == defer* && $(reported 52) == "defer its statements/n5.lean waits" && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] || fail "deferred statement: $(reported 51) / $(reported 52)"
@@ -168,7 +192,7 @@ git -C "$d/c" add -A && git -C "$d/c" commit -qm "$(printf '[site] 1 files (clai
 earlier=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
 claim <<'EOF'
 71 statements/n6.lean alice n6
-72 proofs/n6.lean alice proof-of-n6
+72/s71 proofs/n6.lean alice proof-of-n6
 EOF
 run || fail "recovered statement: $(tail -5 "$fx/err")"
 [[ $(reported 71) == "landed $earlier" && $(reported 72) == "landed $(git --git-dir="$fx/origin.git" rev-parse main)" && $(git --git-dir="$fx/origin.git" rev-parse main) != "$earlier" ]] || fail "recovered statement: $(reported 71) / $(reported 72)"
@@ -216,7 +240,7 @@ CHECK="$fx/check-moving.sh" run || fail "main moved: $(tail -5 "$fx/err")"
 setup
 claim <<'EOF'
 41 statements/f1.lean alice f1
-42 proofs/f1.lean alice proof-of-f1
+42/s41 proofs/f1.lean alice proof-of-f1
 43 proofs/s2.lean bob proof-of-s2
 EOF
 run || fail "sweep setup: $(tail -5 "$fx/err")"

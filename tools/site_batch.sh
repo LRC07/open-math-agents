@@ -116,7 +116,7 @@ fi
 CLAIM="c$(date -u +%Y%m%d%H%M%S)$RANDOM$RANDOM"
 ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "${SITE_BATCH_MAX:-100}" '{action: "claim", claim: $c, n: $n}')") || die "cannot claim from the site's queue"
 jq -e '.files | length > 0' <<< "$ans" > /dev/null || { log "the site's queue is empty"; exit 0; }
-declare -a SEQ=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=()
+declare -a SEQ=() PATHS=() BLOB=() HANDLE=() AT=() AT_ISO=() AGENT=() MODEL=() KIND=() STATUS=() VERDICT=() REASON=() WAIT=() RETRY=() SUBM=()
 # a blocker that may clear (an earlier pull request or batch, a review flag): the file waits and is tried again, for a
 # week from when it was received; after that it is rejected (and can be sent again)
 block() {  # $1 index, $2 reason, $3 seconds until it is tried again
@@ -132,6 +132,7 @@ keep_place() {  # $1 index, $2 reason, $3 seconds until it is tried again (defau
 N=0
 while IFS= read -r row; do
   SEQ+=("$(jq -r .seq <<< "$row")"); PATHS+=("$(jq -r .path <<< "$row")"); HANDLE+=("$(jq -r .handle <<< "$row")")
+  SUBM+=("$(jq -r '.submission // ""' <<< "$row")")
   AT+=("$(date -u -d "$(jq -r .receivedAt <<< "$row")" +%s 2>/dev/null || echo 0)")
   AT_ISO+=("$(date -u -d "@${AT[N]}" +%Y-%m-%dT%H:%M:%SZ)")   # whole seconds, as GitHub's times
   AGENT+=("$(jq -r '.agent | gsub("[^ -~]"; "")' <<< "$row")"); MODEL+=("$(jq -r '.model | gsub("[^ -~]"; "")' <<< "$row")")
@@ -182,7 +183,20 @@ for (( i = 0; i < N; i++ )); do
   STATUS[$i]=A; "${G[@]}" cat-file -e "$c^1:${PATHS[$i]}" 2>/dev/null && STATUS[$i]=M
 done
 
-# --- before the checks: on main already, the same path twice, filing order -------------------------------------------
+# --- before the checks: on main already, the same path twice, filed early, filing order ------------------------------
+# reached_main <path>: when <path> first reached main (as of START), from main's own history: the time of the
+# first-parent commit that added it (a merge's or a landing's time on main, not a contributor's commit date). 0 and the
+# epoch; 2 when that cannot be known (no history, or a shallow history that may begin after it was added).
+reached_main() {
+  local line c t shallow
+  line=$("${G[@]}" log --first-parent --no-renames --diff-filter=A --format='%H %ct' "$START" -- "$1" 2>/dev/null | tail -1) || return 2
+  read -r c t <<< "$line"
+  [[ $c =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]+$ ]] || return 2
+  shallow=$("${G[@]}" rev-parse --git-path shallow)
+  [[ $shallow == /* ]] || shallow="$WS/$shallow"
+  if [[ -f $shallow ]] && grep -qx "$c" "$shallow"; then return 2; fi   # where the history begins: maybe earlier than that
+  printf '%s\n' "$t"
+}
 for (( i = 0; i < N; i++ )); do
   [[ -z ${VERDICT[$i]} ]] || continue
   p=${PATHS[$i]}
@@ -195,6 +209,27 @@ for (( i = 0; i < N; i++ )); do
     if [[ $on == "${BLOB[$i]}" ]]; then VERDICT[$i]=rejected; REASON[$i]="already on main"; continue; fi
     if [[ $p != proofs/* ]]; then VERDICT[$i]=rejected; REASON[$i]="already on main (a different version)"; continue; fi
     STATUS[$i]=M   # a shorter version of a proof on main: the checker applies the shortest-proof rule
+  fi
+  # Filed early (the owner's rule for pull requests, tools/verdict_one.sh): a new proof received before its statement
+  # or reduction was on main is rejected, unless that prerequisite came in the same submission (a proof travels with its
+  # statement). Sent again now, it is a new receipt, received after its prerequisite, behind those who waited for it.
+  if [[ $p == proofs/* && ${STATUS[$i]} == A ]] && pre=$(prerequisite_of "$p"); then
+    same=0; other=0
+    for (( j = 0; j < N; j++ )); do
+      [[ ${PATHS[$j]} == "$pre" ]] || continue
+      if [[ -n ${SUBM[$j]} && ${SUBM[$j]} == "${SUBM[$i]}" ]]; then same=1; else other=1; fi
+    done
+    if (( ! same )); then
+      if "${G[@]}" cat-file -e "$START:$pre" 2>/dev/null; then
+        t=$(reached_main "$pre"); rc=$?
+        if (( rc == 2 )); then keep_place "$i" "when $pre reached main could not be read (filing order)"; continue; fi
+        if (( rc == 0 && t > AT[i] )); then
+          VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main; send it again now that it is"; continue
+        fi
+      elif (( other )); then   # its prerequisite in this claim, from another submission: on main only with this commit
+        VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main (it came in another submission); send it again once it is"; continue
+      fi
+    fi
   fi
 done
 # Filing order: an earlier open pull request or batch from another author, opened before this file was received, goes
