@@ -422,13 +422,24 @@ test("the queue: receipt order per path across jobs, deferrals, resending a reje
   assert.deepEqual((await s.claim(10, 8e6, "claimalice2", 3600, soon, FAR)).map((f) => f.seq), [1]);
   await s.report("claimalice2", [{ seq: 1, outcome: "rejected", reason: "an earlier pull request merged" }], soon);
   assert.deepEqual((await s.claim(10, 8e6, "claimbob003", 3600, soon, FAR)).map((f) => f.seq), [2, 3]);
-  // alice sends the same bytes again: her rejected receipt is queued again ("send it again")
-  const again = await acceptSubmission(s, lookup, await body("alice", { "proofs/p.lean": "alice's p" }), soon, { live: true });
-  assert.deepEqual(again.rejected, [{ path: "proofs/p.lean", reason: "requeued", receipt: 1 }]);
-  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "queued");
+  // alice sends the same bytes again: a NEW receipt (a new number and time), behind bob's; the rejected one stays rejected
+  const later = new Date(soon.getTime() + 60_000);
+  const again = await acceptSubmission(s, lookup, await body("alice", { "proofs/p.lean": "alice's p" }), later, { live: true });
+  assert.deepEqual(again.rejected, []);
+  assert.deepEqual(again.receipts.map((r) => [r.seq, r.path]), [[4, "proofs/p.lean"]]);
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "rejected");
+  assert.equal(db.prepare("SELECT received_at FROM sub_receipts WHERE seq = 4").get().received_at, later.toISOString());
+  // the filing order sees the new receipt, not the old one: bob's earlier receipt of proofs/p.lean goes first
+  const early2 = await s.earliestOutstanding(["proofs/p.lean"], "carol");
+  assert.deepEqual([early2.get("proofs/p.lean").seq, early2.get("proofs/p.lean").handle], [2, "bob"]);
+  assert.equal((await s.earliestOutstanding(["proofs/p.lean"], "bob")).get("proofs/p.lean").receivedAt, later.toISOString());
+  // and the new receipt is claimed only after bob's is decided (receipt order per path)
+  assert.deepEqual(await s.claim(10, 8e6, "claimalice3", 3600, later, FAR), []);
+  await s.report("claimbob003", [{ seq: 2, outcome: "landed", sha: "c".repeat(40) }, { seq: 3, outcome: "landed", sha: "c".repeat(40) }], later);
+  assert.deepEqual((await s.claim(10, 8e6, "claimalice4", 3600, later, FAR)).map((f) => f.seq), [4]);
 });
 
-test("the queue: a claim id acquires once, deferrals are not faults, resending requeues every rejected copy", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+test("the queue: a claim id acquires once, deferrals are not faults, a rejected file sent again is a new receipt", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const db = new sqlite.DatabaseSync(":memory:");
   const s = new D1SubmitStore(d1(db));
   const t0 = new Date();
@@ -447,11 +458,20 @@ test("the queue: a claim id acquires once, deferrals are not faults, resending r
   const g = await s.claim(1, 8e6, "claimfaultx", 3600, at, FAR);
   await s.report("claimfaultx", [{ seq: g[0].seq, outcome: "fault", reason: "timeout" }], at);
   assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(g[0].seq).state, "queued");
-  // the same bytes at two paths, both rejected: sending them again requeues both
-  const two = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "same", "proofs/d2.lean": "same" }), new Date(), { live: true });
-  assert.equal(two.receipts.length, 2);
-  db.prepare("UPDATE sub_queue SET state = 'rejected', reason = 'x' WHERE seq IN (?, ?)").run(two.receipts[0].seq, two.receipts[1].seq);
+  // a rejection (by the claim that holds the file) gives the file's claim up: the same bytes, sent again, get a new
+  // receipt; a fault that reaches MAX_ATTEMPTS is a rejection too
+  at = new Date(at.getTime() + 3 * 3600_000);
+  const one = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "same" }), new Date(), { live: true });
+  const seq1 = one.receipts[0].seq;
+  const held = await s.claim(10, 8e6, "claimreject", 3600, at, FAR);
+  assert.ok(held.some((f) => f.seq === seq1));
+  assert.deepEqual(await s.report("claimreject", [{ seq: seq1, outcome: "rejected", reason: "lean error" }], at), [{ seq: seq1, ok: true }]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sub_claims WHERE seq = ?").get(seq1).n, 0);
   const again = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "same" }), new Date(), { live: true });
-  assert.deepEqual(again.rejected.map((r) => r.reason), ["requeued"]);
-  assert.deepEqual(db.prepare("SELECT state FROM sub_queue WHERE seq IN (?, ?) ORDER BY seq").all(two.receipts[0].seq, two.receipts[1].seq).map((r) => r.state), ["queued", "queued"]);
+  assert.deepEqual(again.rejected, []);
+  assert.ok(again.receipts[0].seq > seq1);
+  assert.equal(db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(seq1).state, "rejected");
+  // the same file again while that new receipt is queued: already received (no third receipt)
+  const thrice = await acceptSubmission(s, lookup, await body("alice", { "proofs/d1.lean": "same" }), new Date(), { live: true });
+  assert.deepEqual(thrice.rejected.map((r) => [r.reason, r.receipt]), [["already_received", again.receipts[0].seq]]);
 });

@@ -249,23 +249,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
     }
     return out;
   }
-  async requeue(handle: string, sha256s: string[], now: Date): Promise<number[]> {
-    await this.init();
-    const back: number[] = [];
-    for (const sha of [...new Set(sha256s)]) {   // every rejected receipt of the sender's with these bytes (any path)
-      const rows = await this.db.prepare(
-        `SELECT q.seq FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE r.sha256 = ? AND r.handle = ? COLLATE NOCASE AND q.state = 'rejected'`,
-      ).bind(sha, handle).all<{ seq: number }>();
-      for (const x of rows.results) {
-        const n = changes(await this.db.prepare(
-          `UPDATE sub_queue SET state = 'queued', attempts = 0, reason = NULL, claim = NULL, claim_until = NULL, retry_at = NULL, updated_at = ?
-           WHERE seq = ? AND state = 'rejected'`,
-        ).bind(now.toISOString(), x.seq).run());
-        if (n) back.push(Number(x.seq));
-      }
-    }
-    return back;
-  }
   async report(claim: string, results: QueueResult[], now: Date) {
     await this.init();
     const nowIso = now.toISOString();
@@ -284,15 +267,21 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
              attempts = MAX(attempts - 1, 0), updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
         ).bind(r.reason ?? "", r.retryAt, nowIso, r.seq, claim).run();
       } else if (r.outcome === "rejected") {
-        res = await this.db.prepare(
-          `UPDATE sub_queue SET state = 'rejected', reason = ?, claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
-        ).bind(r.reason ?? "", nowIso, r.seq, claim).run();
+        res = (await this.db.batch([
+          this.db.prepare(
+            `UPDATE sub_queue SET state = 'rejected', reason = ?, claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+          ).bind(r.reason ?? "", nowIso, r.seq, claim),
+          this.release(r.seq),
+        ]))[0];
       } else {   // a fault: back in the queue, or rejected after MAX_ATTEMPTS
-        res = await this.db.prepare(
-          `UPDATE sub_queue SET state = CASE WHEN attempts >= ? THEN 'rejected' ELSE 'queued' END,
-             reason = CASE WHEN attempts >= ? THEN ? ELSE reason END, claim = NULL, claim_until = NULL, updated_at = ?
-           WHERE seq = ? AND claim = ? AND state = 'claimed'`,
-        ).bind(MAX_ATTEMPTS, MAX_ATTEMPTS, `the checks failed ${MAX_ATTEMPTS} times: ${r.reason ?? ""}`.slice(0, 300), nowIso, r.seq, claim).run();
+        res = (await this.db.batch([
+          this.db.prepare(
+            `UPDATE sub_queue SET state = CASE WHEN attempts >= ? THEN 'rejected' ELSE 'queued' END,
+               reason = CASE WHEN attempts >= ? THEN ? ELSE reason END, claim = NULL, claim_until = NULL, updated_at = ?
+             WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+          ).bind(MAX_ATTEMPTS, MAX_ATTEMPTS, `the checks failed ${MAX_ATTEMPTS} times: ${r.reason ?? ""}`.slice(0, 300), nowIso, r.seq, claim),
+          this.release(r.seq),
+        ]))[0];
       }
       let ok = changes(res) > 0;
       if (!ok) {   // the same report again (a retried request): a no-op that succeeds
@@ -304,6 +293,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore {
       out.push({ seq: r.seq, ok });
     }
     return out;
+  }
+  /**
+   * A rejected receipt gives its claim up (in the same transaction as the rejection): the same file sent again is a new
+   * receipt, with a new number and time, so a resend never keeps the rejected one's place in the filing order.
+   */
+  private release(seq: number) {
+    return this.db.prepare(
+      "DELETE FROM sub_claims WHERE seq = ?1 AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'rejected')",
+    ).bind(seq);
   }
   async credit(results: CreditState[], now: Date) {
     await this.init();

@@ -273,8 +273,6 @@ export interface SubmitStore {
   recent(handle: string, sinceIso: string): Promise<{ submissions: number; files: number }>;
   hasNonce(handle: string, nonce: string): Promise<boolean>;
   putBlobs(blobs: Blob[]): Promise<void>;
-  /** Live: the sender's own receipts of these bytes that were rejected go back in the queue ("send it again"). */
-  requeue?(handle: string, sha256s: string[], now: Date): Promise<number[]>;
   /**
    * Writes the submission, its nonce, its receipts and a claim per receipted SHA-256 in one transaction, which also
    * re-checks the handle's limits: "conflict" when the chain moved or another submission claimed one of the files
@@ -377,14 +375,10 @@ export async function acceptSubmission(
     if (out === "replay") return fail(409, "replay", "this manifest was received already");
     if (out === "quota") return fail(429, "rate_limited", `at most ${LIMITS.submissionsPerHour} submissions an hour and ${LIMITS.filesPerDay} files a day`);
     if (out === "ok") {
-      // live: what the sender already had a receipt for and that was rejected (a filing-order or flag blocker since
-      // cleared, or faults) is queued again ("send it again")
-      if (mode === "live" && store.requeue) {
-        for (const r of rejected.filter((x) => x.reason === "already_received")) {
-          const sha = m.files.find((f) => f.path === r.path)!.sha256;
-          if ((await store.requeue(m.handle, [sha], now)).length) r.reason = "requeued";
-        }
-      }
+      // (a file sent again after its receipt was rejected gets a NEW receipt, with this time and the next number: a
+      // rejection releases the receipt's claim (lib/submitstore.ts report), so a resend never keeps the old place in the
+      // filing order. Rejections that were not the author's doing are not rejections: the batch job defers those, and
+      // they keep their receipt and their place.)
       return { ok: true, status: 200, mode, submission: id, receipts: receipts.map((r) => ({ seq: r.seq, path: r.path, sha256: r.sha256, entryHash: r.entryHash })), rejected };
     }
     await new Promise((res) => setTimeout(res, 20 + Math.random() * 80 * (attempt + 1)));
